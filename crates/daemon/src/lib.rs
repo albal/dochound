@@ -499,6 +499,7 @@ impl Inner {
             blobs: done.removed.blobs,
             skipped: done.skipped,
             has_more_skipped: done.has_more_skipped,
+            listed_empty: done.listed_empty,
         })
     }
 

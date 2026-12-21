@@ -293,8 +293,9 @@ impl Harness {
 
 fn reconciled(reply: Reply) -> (u32, u32, u32, Vec<SkippedSighting>) {
     match reply {
-        Reply::FolderReconciled { locations, sightings, blobs, skipped, has_more_skipped } => {
+        Reply::FolderReconciled { locations, sightings, blobs, skipped, has_more_skipped, listed_empty } => {
             assert!(!has_more_skipped);
+            assert!(!listed_empty);
             (locations, sightings, blobs, skipped)
         }
         other => panic!("expected folder_reconciled, got {other:?}"),
@@ -327,7 +328,7 @@ fn reconciling_one_folder_leaves_other_folders_and_accounts_alone() {
         ..hashed("pcn@x", "pcn.pdf", "penalty notice")
     });
 
-    let (locations, sightings, blobs, _) = reconciled(h.reconcile("/INBOX", &[]));
+    let (locations, sightings, blobs, _) = reconciled(h.reconcile("/INBOX", &["other@x"]));
 
     assert_eq!((locations, sightings, blobs), (1, 0, 0));
     match h.request(Request::ListSightings(dochound_protocol::ListSightings {
@@ -384,6 +385,28 @@ fn reconcile_lists_the_skipped_sightings_still_in_the_folder_for_checking_again(
         ]
     );
     assert_eq!(h.skipped(), SkippedCounts { encrypted: 1, too_large: 2, excluded_file_type: 0 });
+}
+
+#[test]
+fn a_folder_listed_as_empty_is_not_reconciled_while_the_index_has_locations_in_it() {
+    let mut h = Harness::new();
+    h.index(hashed("a@x", "a.pdf", "invoice one"), "invoice one");
+    h.record(skipped("big@x", "1.2", SkipReason::TooLarge));
+
+    // An IMAP folder Thunderbird has not synced yet lists no messages.
+    match h.reconcile("/INBOX", &[]) {
+        Reply::FolderReconciled { locations, sightings, blobs, listed_empty, .. } => {
+            assert!(listed_empty, "the reply says the folder was left alone");
+            assert_eq!((locations, sightings, blobs), (0, 0, 0));
+        }
+        other => panic!("expected folder_reconciled, got {other:?}"),
+    }
+    assert_eq!(h.search("invoice").len(), 1);
+    assert_eq!(h.skipped().too_large, 1);
+
+    // A folder the Index has nothing in is reconciled as usual.
+    let (locations, ..) = reconciled(h.reconcile("/Empty", &[]));
+    assert_eq!(locations, 0);
 }
 
 #[test]

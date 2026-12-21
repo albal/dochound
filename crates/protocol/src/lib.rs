@@ -316,6 +316,10 @@ pub struct MoveLocation {
 /// [`RemoveLocation`]. The reply lists the Skipped Sightings still in the
 /// folder.
 ///
+/// A list with no messages at all, for a folder where the Index has
+/// Locations, removes nothing and the reply says `listed_empty`:
+/// Thunderbird lists an IMAP folder it has not synced yet as empty.
+///
 /// A big folder's Message-IDs can be sent in batches, to keep each request
 /// small: every batch but the last has `more: true`, and the reply to the
 /// first is [`Reply::ReconcileContinues`] with a `session` that the later
@@ -611,6 +615,11 @@ pub enum Reply {
         /// The folder has more Skipped Sightings than fit in the reply.
         #[serde(default)]
         has_more_skipped: bool,
+        /// The folder was listed with no messages although the Index has
+        /// Locations in it, as an IMAP folder Thunderbird has not synced yet
+        /// is, so nothing was removed.
+        #[serde(default)]
+        listed_empty: bool,
     },
     SearchResults {
         results: Vec<SearchResult>,

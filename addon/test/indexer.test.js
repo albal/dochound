@@ -280,6 +280,7 @@ test("Index folder pages through the whole folder and queues every Attachment", 
     indexed: 250,
     failed: [],
     removed: { locations: 0, sightings: 0, blobs: 0 },
+    listedEmpty: false,
     stillSkipped: { encrypted: 0, too_large: 0, excluded_file_type: 0 },
   });
 });

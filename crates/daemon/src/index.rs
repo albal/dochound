@@ -173,6 +173,9 @@ pub struct Removed {
 #[derive(Debug, Clone)]
 pub struct Reconciled {
     pub removed: Removed,
+    /// No message was listed although the folder has Locations, so none
+    /// were removed: an unsynced folder looks empty.
+    pub listed_empty: bool,
     pub skipped: Vec<SkippedSighting>,
     pub has_more_skipped: bool,
 }
@@ -468,18 +471,30 @@ impl Index {
 
     /// Ends a session: removes the folder as a Location from every Sighting
     /// of the Account whose message the session did not list, cleans up,
-    /// and lists the Skipped Sightings left in the folder.
+    /// and lists the Skipped Sightings left in the folder. A session that
+    /// listed no message removes nothing from a folder that has Locations:
+    /// Thunderbird lists an IMAP folder it has not synced yet as empty.
     pub fn finish_reconcile(&mut self, session: u64, account_key: &str, folder: &str) -> Result<Reconciled> {
         let tx = self.conn.transaction()?;
-        let locations = tx.execute(
-            "DELETE FROM locations WHERE folder = ?3 AND sighting_id IN (
-                 SELECT s.id FROM sightings s
-                 WHERE s.account_key = ?2 AND s.message_id NOT IN (
-                     SELECT message_id FROM reconcile_seen WHERE session = ?1))",
+        let listed_empty: bool = tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM reconcile_seen WHERE session = ?1)
+                 AND EXISTS (SELECT 1 FROM locations l JOIN sightings s ON s.id = l.sighting_id
+                             WHERE s.account_key = ?2 AND l.folder = ?3)",
             params![session as i64, account_key, folder],
+            |r| r.get(0),
         )?;
-        let mut removed = clean_up(&tx, account_key, None)?;
-        removed.locations = locations as u32;
+        let mut removed = Removed::default();
+        if !listed_empty {
+            let locations = tx.execute(
+                "DELETE FROM locations WHERE folder = ?3 AND sighting_id IN (
+                     SELECT s.id FROM sightings s
+                     WHERE s.account_key = ?2 AND s.message_id NOT IN (
+                         SELECT message_id FROM reconcile_seen WHERE session = ?1))",
+                params![session as i64, account_key, folder],
+            )?;
+            removed = clean_up(&tx, account_key, None)?;
+            removed.locations = locations as u32;
+        }
         tx.execute("DELETE FROM reconcile_seen WHERE session = ?1", [session as i64])?;
         tx.execute("DELETE FROM reconcile_sessions WHERE id = ?1", [session as i64])?;
 
@@ -511,6 +526,7 @@ impl Index {
         tx.commit()?;
         Ok(Reconciled {
             removed,
+            listed_empty,
             has_more_skipped: skipped.next_offset.is_some(),
             skipped: skipped.items,
         })

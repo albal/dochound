@@ -175,6 +175,26 @@ test("reconciling reports what the daemon removed", async () => {
   assert.deepEqual(summary.removed, { locations: 3, sightings: 2, blobs: 1 });
 });
 
+test("a folder the daemon left alone because it was listed empty is reported, not counted as removals", async () => {
+  const port = fakeNativePort({
+    reconcile_folder: () => ({
+      result: "folder_reconciled", locations: 0, sightings: 0, blobs: 0, skipped: [], has_more_skipped: false, listed_empty: true,
+    }),
+  });
+  const { indexer } = setup({ folders: { [INBOX.id]: [] }, port });
+
+  const summary = await indexer.indexFolder(INBOX);
+
+  assert.equal(summary.listedEmpty, true);
+  assert.deepEqual(summary.removed, { locations: 0, sightings: 0, blobs: 0 });
+});
+
+test("a folder reconciled as usual is not reported as listed empty", async () => {
+  const { indexer } = setup({ folders: { [INBOX.id]: [] } });
+  const summary = await indexer.indexFolder(INBOX);
+  assert.equal(summary.listedEmpty, false);
+});
+
 test("an emptied folder is reconciled too, so its deleted messages leave the Index", async () => {
   const { indexer, port } = setup({ folders: { [INBOX.id]: [] } });
 

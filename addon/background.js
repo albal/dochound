@@ -121,7 +121,12 @@ async function indexAndReport(what, action) {
     `DocHound: ${what}: ${total.sightings} attachments in ${total.messages} messages, ` +
       `${total.skipped} skipped, ${total.uploaded} sent for extraction, ${total.failed.length} could not be read`,
   );
-  if (total.removed) {
+  if (total.listedEmpty) {
+    console.warn(
+      `DocHound: ${what}: Thunderbird listed no messages, but the Index has attachments there; ` +
+        `the folder may not be synced yet, so nothing was removed. Re-index it once it has synced.`,
+    );
+  } else if (total.removed) {
     const { locations, sightings, blobs } = total.removed;
     const s = total.stillSkipped;
     console.info(

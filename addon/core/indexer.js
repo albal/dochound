@@ -278,15 +278,20 @@ export function createIndexer({ messages, accounts, daemon }) {
      * @returns {Promise<{messages: number, sightings: number, skipped: number,
      *   uploaded: number, indexed: number, failed: {filename: string, error: string}[],
      *   removed: {locations: number, sightings: number, blobs: number},
-     *   stillSkipped: {encrypted: number, too_large: number, excluded_file_type: number}}>}
-     *   `removed` is what Reconcile folder removed; `stillSkipped` counts the
-     *   folder's Skipped Sightings left afterwards, as far as the reply lists them.
+     *   stillSkipped: {encrypted: number, too_large: number, excluded_file_type: number},
+     *   listedEmpty: boolean}>}
+     *   `removed` is what Reconcile folder removed; `listedEmpty` is true when
+     *   the folder listed no messages although the Index has Locations in it
+     *   (an IMAP folder not synced yet), so the daemon removed nothing;
+     *   `stillSkipped` counts the folder's Skipped Sightings left afterwards,
+     *   as far as the reply lists them.
      */
     async indexFolder(folder) {
       const messageIds = [];
       const total = await indexList(await messages.list(folder.id), { messageIds });
       const reply = await reconcileFolder(folder, messageIds);
       total.removed = { locations: reply.locations, sightings: reply.sightings, blobs: reply.blobs };
+      total.listedEmpty = Boolean(reply.listed_empty);
       total.stillSkipped = { encrypted: 0, too_large: 0, excluded_file_type: 0 };
       for (const s of reply.skipped ?? []) total.stillSkipped[s.skip_reason]++;
       return total;
