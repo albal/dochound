@@ -271,6 +271,36 @@ impl Index {
         Ok(removed)
     }
 
+    /// Removes `folder` from the Sightings of one message whose part is not
+    /// in `part_names`, then cleans up.
+    pub fn reconcile_message(
+        &mut self,
+        account_key: &str,
+        message_id: &str,
+        folder: &str,
+        part_names: &[String],
+    ) -> Result<Removed> {
+        let tx = self.conn.transaction()?;
+        let parts: Vec<(i64, String)> = tx
+            .prepare(
+                "SELECT s.id, s.part_name FROM sightings s JOIN locations l ON l.sighting_id = s.id
+                 WHERE s.account_key = ?1 AND s.message_id = ?2 AND l.folder = ?3",
+            )?
+            .query_map(params![account_key, message_id, folder], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?;
+        let mut locations = 0;
+        for (id, _) in parts.iter().filter(|(_, p)| !part_names.contains(p)) {
+            locations += tx.execute(
+                "DELETE FROM locations WHERE sighting_id = ?1 AND folder = ?2",
+                params![id, folder],
+            )?;
+        }
+        let mut removed = clean_up(&tx, account_key, Some(message_id))?;
+        removed.locations = locations as u32;
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// Moves the Sightings of one message from `folder` to `to_folder` in
     /// `to_account` (the same Account if `None`). Returns how many moved.
     pub fn move_location(

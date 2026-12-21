@@ -10,7 +10,7 @@ use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
-    Account, CheckBlob, JobCounts, MoveLocation, RecordSighting, RemoveLocation, Reply, Request,
+    Account, CheckBlob, JobCounts, MoveLocation, ReconcileMessage, RecordSighting, RemoveLocation, Reply, Request,
     ReconcileFolder, SearchResult, SettingsUpdate, SkipReason, SkippedCounts, SkippedSighting,
     TextSearch, UploadBlob,
 };
@@ -528,4 +528,59 @@ fn moving_a_message_that_was_never_indexed_does_nothing() {
 
     assert_eq!(h.move_to("never@x", "/INBOX", "/Archive", None), Reply::LocationMoved { sightings: 0 });
     assert!(h.sightings_of("anything").is_empty());
+}
+
+// Reconcile message: the parts a message has now, after it is indexed again.
+
+impl Harness {
+    fn parts_now(&self, message_id: &str, folder: &str, part_names: &[&str]) -> Reply {
+        self.request(Request::ReconcileMessage(ReconcileMessage {
+            account: account(),
+            message_id: message_id.into(),
+            folder: folder.into(),
+            part_names: part_names.iter().map(|p| p.to_string()).collect(),
+        }))
+    }
+}
+
+fn encrypted_placeholder(message_id: &str) -> RecordSighting {
+    RecordSighting { filename: "smime.p7m".into(), ..skipped(message_id, "1", SkipReason::Encrypted) }
+}
+
+#[test]
+fn after_an_opt_in_the_encrypted_placeholder_gives_way_to_the_decrypted_attachments() {
+    let mut h = Harness::new();
+    h.record(encrypted_placeholder("sealed@x"));
+
+    // The Account opted in to encrypted mail and the message was indexed again.
+    h.index(hashed("sealed@x", "contract.pdf", "signed contract"), "signed contract");
+    assert_eq!(h.parts_now("sealed@x", "/INBOX", &["1.2"]), removed(1, 1, 0));
+
+    assert_eq!(h.skipped(), SkippedCounts::default(), "the placeholder no longer counts as skipped");
+    assert_eq!(h.search("contract").len(), 1);
+}
+
+#[test]
+fn after_an_opt_out_the_decrypted_attachments_leave_the_index() {
+    let mut h = Harness::new();
+    h.index(hashed("sealed@x", "contract.pdf", "signed contract"), "signed contract");
+
+    // The Account opted out again and the message was indexed again.
+    h.record(encrypted_placeholder("sealed@x"));
+    assert_eq!(h.parts_now("sealed@x", "/INBOX", &["1"]), removed(1, 1, 1));
+
+    assert!(h.search("contract").is_empty());
+    assert_eq!(h.check("signed contract"), UNKNOWN, "the decrypted text is gone");
+    assert_eq!(h.skipped().encrypted, 1);
+}
+
+#[test]
+fn reconciling_a_message_in_one_folder_leaves_its_other_labels_alone() {
+    let h = Harness::new();
+    h.record(encrypted_placeholder("sealed@x"));
+    h.record(RecordSighting { folder: "/[Gmail]/All Mail".into(), ..encrypted_placeholder("sealed@x") });
+
+    assert_eq!(h.parts_now("sealed@x", "/INBOX", &[]), removed(1, 0, 0));
+
+    assert_eq!(h.skipped().encrypted, 1, "still under All Mail until that folder is indexed again");
 }

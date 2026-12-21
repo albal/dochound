@@ -43,6 +43,7 @@ pub enum Request {
     RemoveLocation(RemoveLocation),
     MoveLocation(MoveLocation),
     ReconcileFolder(ReconcileFolder),
+    ReconcileMessage(ReconcileMessage),
     TextSearch(TextSearch),
     ListSightings(ListSightings),
     /// Settings: replies with the current [`Settings`].
@@ -285,6 +286,27 @@ pub struct ReconcileFolder {
     /// first batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<u64>,
+}
+
+/// Reconcile message: after indexing a message in a folder, these are all
+/// the parts it has Sightings for now. Every other Sighting of the message
+/// loses the folder as a Location, and clean-up cascades as for
+/// [`RemoveLocation`]; the reply is [`Reply::LocationRemoved`].
+///
+/// This is how a message that changed shape on a Re-index sheds its old
+/// Sightings: after an opt-in to encrypted mail, the Skipped Sighting for
+/// the encrypted part gives way to the decrypted Attachments, and after an
+/// opt-out the decrypted Attachments give way to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconcileMessage {
+    pub account: Account,
+    pub message_id: String,
+    /// Folder path the message was indexed in.
+    pub folder: String,
+    /// Part names of every Attachment the message now has a Sighting for,
+    /// skipped or not. Empty when it has none.
+    #[serde(default)]
+    pub part_names: Vec<String>,
 }
 
 /// A Skipped Sighting as Reconcile folder lists it, so the add-on can

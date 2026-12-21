@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
-    CheckBlob, ErrorCode, JobState, ListSightings, MoveLocation, ReconcileFolder, RecordSighting, RemoveLocation, Reply,
+    CheckBlob, ErrorCode, JobState, ListSightings, MoveLocation, ReconcileFolder, ReconcileMessage, RecordSighting, RemoveLocation, Reply,
     Request, SearchFilters, Settings, SettingsUpdate, TextSearch, UploadBlob, RECENT_ERRORS,
 };
 use sha2::{Digest, Sha256};
@@ -83,6 +83,7 @@ impl Daemon {
             Request::RemoveLocation(r) => inner.remove_location(&r),
             Request::MoveLocation(m) => inner.move_location(&m),
             Request::ReconcileFolder(r) => inner.reconcile_folder(&r),
+            Request::ReconcileMessage(r) => inner.reconcile_message(&r),
             Request::TextSearch(q) => inner.text_search(&q),
             Request::ListSightings(l) => inner.list_sightings(&l),
             Request::GetSettings => Ok(Reply::Settings(Box::new(inner.settings().clone()))),
@@ -271,6 +272,17 @@ impl Inner {
         let removed = self
             .index()
             .remove_location(&r.account.key, &r.message_id, &r.folder)
+            .map_err(internal)?;
+        Ok(self.removed(removed))
+    }
+
+    fn reconcile_message(&self, r: &ReconcileMessage) -> Result<Reply, Reply> {
+        if r.account.key.is_empty() || r.message_id.is_empty() || r.folder.is_empty() {
+            return Err(bad_request("account key, message_id and folder are required"));
+        }
+        let removed = self
+            .index()
+            .reconcile_message(&r.account.key, &r.message_id, &r.folder, &r.part_names)
             .map_err(internal)?;
         Ok(self.removed(removed))
     }
