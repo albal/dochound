@@ -3,9 +3,11 @@
 use std::path::Path;
 
 use dochound_protocol::{
-    Account, JobState, RecordSighting, SearchResult, SightingSummary, MATCH_END, MATCH_START,
+    Account, JobState, RecordSighting, SearchFilters, SearchResult, SightingSummary, MATCH_END,
+    MATCH_START, MAX_REPLY_RESULTS_BYTES,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -204,44 +206,77 @@ impl Index {
         Ok(())
     }
 
-    /// Text Search: one result per Blob, best match first. Returns the page
-    /// and whether more results follow.
+    /// Text Search: one result per Blob whose Sightings pass the filters,
+    /// best match first, starting at `offset`. Stops early rather than let
+    /// the page's JSON grow past [`MAX_REPLY_RESULTS_BYTES`].
     pub fn text_search(
         &self,
         query: &str,
+        filters: &SearchFilters,
         offset: u32,
         limit: u32,
-    ) -> Result<(Vec<SearchResult>, bool)> {
-        let hits = match self.matching_blobs(query, offset, limit + 1) {
+    ) -> Result<Page<SearchResult>> {
+        let hits = match self.matching_blobs(query, filters, offset, limit + 1) {
             Ok(hits) => hits,
             // A query that isn't valid FTS5 syntax is searched as a phrase.
             Err(e) if e.to_string().contains("fts5") => {
-                self.matching_blobs(&as_phrase(query), offset, limit + 1)?
+                self.matching_blobs(&as_phrase(query), filters, offset, limit + 1)?
             }
             Err(e) => return Err(e),
         };
-        let has_more = hits.len() > limit as usize;
-        let mut results = Vec::new();
+        let more_rows = hits.len() > limit as usize;
+        let mut page = PageBuilder::new(offset);
         for hit in hits.into_iter().take(limit as usize) {
-            if let Some(result) = self.result_for(hit)? {
-                results.push(result);
+            if page.full {
+                break;
             }
+            let result = self.result_for(hit, filters)?;
+            page.push(result);
         }
-        Ok((results, has_more))
+        Ok(page.finish(more_rows))
     }
 
-    fn matching_blobs(&self, query: &str, offset: u32, limit: u32) -> Result<Vec<Hit>> {
+    /// The Sightings of one Blob that pass the filters, newest first.
+    pub fn list_sightings(
+        &self,
+        hash: &str,
+        filters: &SearchFilters,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Page<SightingSummary>> {
+        let found = self.passing_sightings(hash, filters, limit + 1, offset)?;
+        let more_rows = found.len() > limit as usize;
+        let mut page = PageBuilder::new(offset);
+        for (id, summary) in found.into_iter().take(limit as usize) {
+            if page.full {
+                break;
+            }
+            page.push(Some(self.with_folders(id, summary)?));
+        }
+        Ok(page.finish(more_rows))
+    }
+
+    fn matching_blobs(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<Hit>> {
+        let (clause, mut args) = filter_sql(filters);
         let sql = format!(
             "SELECT b.hash, b.method, snippet(blob_text, -1, '{MATCH_START}', '{MATCH_END}', '…', 24)
              FROM blob_text JOIN blobs b ON b.id = blob_text.rowid
-             WHERE blob_text MATCH ?1
-               AND EXISTS (SELECT 1 FROM sightings s JOIN locations l ON l.sighting_id = s.id
-                           WHERE s.hash = b.hash)
+             WHERE blob_text MATCH ?
+               AND EXISTS (SELECT 1 FROM sightings s WHERE s.hash = b.hash AND {clause})
              ORDER BY bm25(blob_text, 5.0, 1.0), b.id
-             LIMIT ?2 OFFSET ?3"
+             LIMIT ? OFFSET ?"
         );
+        args.insert(0, Value::Text(query.to_string()));
+        args.push(Value::Integer(limit.into()));
+        args.push(Value::Integer(offset.into()));
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![query, limit, offset], |r| {
+        let rows = stmt.query_map(params_from_iter(args), |r| {
             Ok(Hit {
                 hash: r.get(0)?,
                 method: r.get(1)?,
@@ -251,57 +286,74 @@ impl Index {
         rows.collect()
     }
 
-    fn result_for(&self, hit: Hit) -> Result<Option<SearchResult>> {
-        let newest = self
-            .conn
-            .query_row(
-                "SELECT s.id, s.account_key, a.id_hint, s.message_id, s.synthetic, s.filename,
-                        s.subject, s.author, s.date
-                 FROM sightings s JOIN accounts a ON a.key = s.account_key
-                 WHERE s.hash = ?1
-                   AND EXISTS (SELECT 1 FROM locations l WHERE l.sighting_id = s.id)
-                 ORDER BY s.date DESC, s.id DESC
-                 LIMIT 1",
-                [&hit.hash],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(5)?,
-                        SightingSummary {
-                            account: Account {
-                                key: r.get(1)?,
-                                id_hint: r.get(2)?,
-                            },
-                            message_id: r.get(3)?,
-                            synthetic: r.get(4)?,
-                            subject: r.get(6)?,
-                            author: r.get(7)?,
-                            date: r.get(8)?,
-                            folders: Vec::new(),
-                        },
-                    ))
+    /// Sightings of `hash` that pass the filters, newest first, with their ids.
+    fn passing_sightings(
+        &self,
+        hash: &str,
+        filters: &SearchFilters,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<(i64, SightingSummary)>> {
+        let (clause, mut args) = filter_sql(filters);
+        let sql = format!(
+            "SELECT s.id, s.account_key, a.id_hint, s.message_id, s.synthetic, s.filename,
+                    s.subject, s.author, s.date
+             FROM sightings s JOIN accounts a ON a.key = s.account_key
+             WHERE s.hash = ? AND {clause}
+             ORDER BY s.date DESC, s.id DESC
+             LIMIT ? OFFSET ?"
+        );
+        args.insert(0, Value::Text(hash.to_string()));
+        args.push(Value::Integer(limit.into()));
+        args.push(Value::Integer(offset.into()));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                SightingSummary {
+                    account: Account {
+                        key: r.get(1)?,
+                        id_hint: r.get(2)?,
+                    },
+                    message_id: r.get(3)?,
+                    synthetic: r.get(4)?,
+                    filename: shorten(r.get(5)?),
+                    subject: shorten(r.get(6)?),
+                    author: shorten(r.get(7)?),
+                    date: r.get(8)?,
+                    folders: Vec::new(),
                 },
-            )
-            .optional()?;
-        let Some((sighting_id, filename, mut sighting)) = newest else {
-            return Ok(None);
-        };
+            ))
+        })?;
+        rows.collect()
+    }
+
+    fn with_folders(&self, sighting_id: i64, mut summary: SightingSummary) -> Result<SightingSummary> {
         let mut stmt = self
             .conn
-            .prepare("SELECT folder FROM locations WHERE sighting_id = ?1 ORDER BY folder")?;
-        sighting.folders = stmt
+            .prepare_cached("SELECT folder FROM locations WHERE sighting_id = ?1 ORDER BY folder")?;
+        summary.folders = stmt
             .query_map([sighting_id], |r| r.get(0))?
             .collect::<Result<_>>()?;
+        Ok(summary)
+    }
+
+    fn result_for(&self, hit: Hit, filters: &SearchFilters) -> Result<Option<SearchResult>> {
+        let Some((id, newest)) = self.passing_sightings(&hit.hash, filters, 1, 0)?.pop() else {
+            return Ok(None);
+        };
+        let sighting = self.with_folders(id, newest)?;
+        let (clause, mut args) = filter_sql(filters);
+        args.insert(0, Value::Text(hit.hash.clone()));
         let total: u32 = self.conn.query_row(
-            "SELECT count(*) FROM sightings s
-             WHERE s.hash = ?1 AND EXISTS (SELECT 1 FROM locations l WHERE l.sighting_id = s.id)",
-            [&hit.hash],
+            &format!("SELECT count(*) FROM sightings s WHERE s.hash = ? AND {clause}"),
+            params_from_iter(args),
             |r| r.get(0),
         )?;
         Ok(Some(SearchResult {
             hash: hit.hash,
-            filename,
-            snippet: hit.snippet,
+            filename: sighting.filename.clone(),
+            snippet: shorten_to(hit.snippet, MAX_SNIPPET_CHARS),
             method: hit.method,
             sighting,
             other_sightings: total.saturating_sub(1),
@@ -309,10 +361,118 @@ impl Index {
     }
 }
 
+/// One page of a paged reply.
+#[derive(Debug)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// Where the next page starts, if there is one.
+    pub next_offset: Option<u32>,
+}
+
+/// Collects a page, stopping once the items' JSON would pass
+/// [`MAX_REPLY_RESULTS_BYTES`]. A page always takes at least one item so
+/// paging makes progress; display text is shortened, so one item is small.
+struct PageBuilder<T> {
+    offset: u32,
+    /// Rows used up, including any that produced no item.
+    consumed: u32,
+    bytes: usize,
+    items: Vec<T>,
+    /// The budget is spent: push nothing more.
+    full: bool,
+}
+
+impl<T: serde::Serialize> PageBuilder<T> {
+    fn new(offset: u32) -> Self {
+        PageBuilder { offset, consumed: 0, bytes: 0, items: Vec::new(), full: false }
+    }
+
+    /// Adds an item; `None` (a row that has no item) still uses up its offset.
+    fn push(&mut self, item: Option<T>) {
+        if let Some(item) = item {
+            let size = serde_json::to_vec(&item).map(|v| v.len()).unwrap_or(0);
+            if !self.items.is_empty() && self.bytes + size > MAX_REPLY_RESULTS_BYTES {
+                self.full = true;
+                return;
+            }
+            self.bytes += size;
+            self.items.push(item);
+        }
+        self.consumed += 1;
+    }
+
+    /// `more_rows` says whether rows exist past the ones offered to `push`.
+    fn finish(self, more_rows: bool) -> Page<T> {
+        let more = self.full || more_rows;
+        Page {
+            items: self.items,
+            next_offset: more.then_some(self.offset + self.consumed),
+        }
+    }
+}
+
 struct Hit {
     hash: String,
     method: Option<String>,
     snippet: String,
+}
+
+/// Longest filename, subject or sender in a reply, in characters.
+const MAX_TEXT_CHARS: usize = 300;
+/// Longest snippet in a reply, in characters.
+const MAX_SNIPPET_CHARS: usize = 1000;
+
+fn shorten(s: String) -> String {
+    shorten_to(s, MAX_TEXT_CHARS)
+}
+
+/// Cuts `s` to `max` characters, ending in `…` if cut, never inside a match
+/// marker pair (an unclosed marker is closed).
+fn shorten_to(s: String, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s;
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    if out.matches(MATCH_START).count() > out.matches(MATCH_END).count() {
+        out.push(MATCH_END);
+    }
+    out.push('…');
+    out
+}
+
+/// SQL over a Sighting `s` that is true when it passes the filters and has
+/// a Location, with its positional arguments.
+fn filter_sql(f: &SearchFilters) -> (String, Vec<Value>) {
+    let mut clause = String::from("EXISTS (SELECT 1 FROM locations l WHERE l.sighting_id = s.id");
+    let mut args = Vec::new();
+    if let Some(folder) = &f.folder {
+        clause.push_str(" AND l.folder = ?");
+        args.push(Value::Text(folder.clone()));
+    }
+    clause.push(')');
+    if let Some(sender) = f.sender.as_deref().filter(|s| !s.is_empty()) {
+        clause.push_str(" AND instr(lower(s.author), lower(?)) > 0");
+        args.push(Value::Text(sender.to_string()));
+    }
+    if let Some(from) = f.date_from {
+        clause.push_str(" AND s.date >= ?");
+        args.push(Value::Integer(from));
+    }
+    if let Some(to) = f.date_to {
+        clause.push_str(" AND s.date < ?");
+        args.push(Value::Integer(to));
+    }
+    if let Some(account) = &f.account {
+        clause.push_str(" AND s.account_key = ?");
+        args.push(Value::Text(account.clone()));
+    }
+    if !f.file_types.is_empty() {
+        // Extensions are checked to be plain alphanumerics, so LIKE needs no escaping.
+        let alternatives = vec!["lower(s.filename) LIKE ('%.' || ?)"; f.file_types.len()];
+        clause.push_str(&format!(" AND ({})", alternatives.join(" OR ")));
+        args.extend(f.file_types.iter().map(|t| Value::Text(t.to_ascii_lowercase())));
+    }
+    (clause, args)
 }
 
 /// Keeps the Blob's searchable filenames in step with its Sightings.

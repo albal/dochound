@@ -39,6 +39,7 @@ pub enum Request {
     RecordSighting(RecordSighting),
     UploadBlob(UploadBlob),
     TextSearch(TextSearch),
+    ListSightings(ListSightings),
 }
 
 /// An Account as the add-on identifies it.
@@ -113,17 +114,76 @@ pub struct UploadChunk {
 }
 
 /// Text Search over extracted text and filenames.
+///
+/// `query` is FTS5 syntax: terms are ANDed, `AND`/`OR`/`NOT` (uppercase)
+/// combine them and `"..."` is a phrase. A query that is not valid FTS5 is
+/// searched as one phrase. Results come one per Blob, a page at a time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextSearch {
     pub query: String,
     #[serde(default)]
+    pub filters: SearchFilters,
+    /// Where the page starts: 0, or the previous reply's `next_offset`.
+    #[serde(default)]
     pub offset: u32,
+    /// Most results in the page. The daemon may return fewer to keep the
+    /// reply small, and says where to carry on in `next_offset`.
     #[serde(default = "default_limit")]
     pub limit: u32,
 }
 
+impl Default for TextSearch {
+    fn default() -> Self {
+        TextSearch {
+            query: String::new(),
+            filters: SearchFilters::default(),
+            offset: 0,
+            limit: default_limit(),
+        }
+    }
+}
+
 fn default_limit() -> u32 {
     20
+}
+
+/// Filters on Sightings. A Blob is a result only if at least one of its
+/// Sightings passes every filter that is set. Unset filters pass everything.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilters {
+    /// Case-insensitive text the sender (`author`) must contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    /// Earliest message date, inclusive, in ms since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_from: Option<i64>,
+    /// Latest message date, exclusive, in ms since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_to: Option<i64>,
+    /// Filename extensions without the dot, e.g. `["pdf"]` or
+    /// `["png", "jpg", "jpeg"]`. Case-insensitive; empty means any type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_types: Vec<String>,
+    /// Account key, e.g. `al@example.com/imap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Folder path one of the Sighting's Locations must be, e.g. `/INBOX`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+/// List Sightings: the Sightings of one Blob that pass the filters, newest
+/// first, a page at a time. The first is the one a search result shows, so
+/// "also in N other messages" lists from `offset: 1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListSightings {
+    pub hash: String,
+    #[serde(default)]
+    pub filters: SearchFilters,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
 }
 
 /// A reply to a request.
@@ -153,6 +213,16 @@ pub enum Reply {
     SearchResults {
         results: Vec<SearchResult>,
         has_more: bool,
+        /// The `offset` of the next page, when `has_more`.
+        #[serde(default)]
+        next_offset: Option<u32>,
+    },
+    /// The answer to List Sightings.
+    Sightings {
+        sightings: Vec<SightingSummary>,
+        has_more: bool,
+        #[serde(default)]
+        next_offset: Option<u32>,
     },
     Error {
         code: ErrorCode,
@@ -199,11 +269,16 @@ pub struct SearchResult {
     pub snippet: String,
     /// How the text was extracted, e.g. `pdftotext`.
     pub method: Option<String>,
-    /// The newest Sighting of the Blob.
+    /// The newest Sighting of the Blob that passes the filters.
     pub sighting: SightingSummary,
-    /// How many other Sightings the Blob has.
+    /// How many other Sightings of the Blob pass the filters.
     pub other_sightings: u32,
 }
+
+/// The most bytes of JSON results the daemon puts in one reply. Native
+/// Messaging closes the connection on a host-to-add-on message over 1 MiB,
+/// so pages stay far below that.
+pub const MAX_REPLY_RESULTS_BYTES: usize = 256 * 1024;
 
 pub const MATCH_START: char = '\u{2}';
 pub const MATCH_END: char = '\u{3}';
@@ -213,6 +288,9 @@ pub struct SightingSummary {
     pub account: Account,
     pub message_id: String,
     pub synthetic: bool,
+    /// The Attachment's filename in this message.
+    #[serde(default)]
+    pub filename: String,
     pub subject: String,
     pub author: String,
     pub date: i64,

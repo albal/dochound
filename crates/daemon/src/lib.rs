@@ -11,7 +11,10 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
-use dochound_protocol::{CheckBlob, ErrorCode, JobState, RecordSighting, Reply, Request, UploadBlob};
+use dochound_protocol::{
+    CheckBlob, ErrorCode, JobState, ListSightings, RecordSighting, Reply, Request, SearchFilters,
+    TextSearch, UploadBlob,
+};
 use sha2::{Digest, Sha256};
 
 pub mod extract;
@@ -49,17 +52,41 @@ impl Daemon {
             Request::CheckBlob(c) => self.check_blob(&c),
             Request::RecordSighting(s) => self.record_sighting(&s),
             Request::UploadBlob(u) => self.upload_blob(&u),
-            Request::TextSearch(q) => self
-                .index()
-                .text_search(&q.query, q.offset, q.limit.clamp(1, 100))
-                .map(|(results, has_more)| Reply::SearchResults { results, has_more })
-                .map_err(internal),
+            Request::TextSearch(q) => self.text_search(&q),
+            Request::ListSightings(l) => self.list_sightings(&l),
         };
         result.unwrap_or_else(|e| e)
     }
 
     fn index(&self) -> std::sync::MutexGuard<'_, Index> {
         self.index.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn text_search(&self, q: &TextSearch) -> Result<Reply, Reply> {
+        check_filters(&q.filters)?;
+        let page = self
+            .index()
+            .text_search(&q.query, &q.filters, q.offset, q.limit.clamp(1, MAX_PAGE))
+            .map_err(internal)?;
+        Ok(Reply::SearchResults {
+            results: page.items,
+            has_more: page.next_offset.is_some(),
+            next_offset: page.next_offset,
+        })
+    }
+
+    fn list_sightings(&self, l: &ListSightings) -> Result<Reply, Reply> {
+        check_hash_format(&l.hash)?;
+        check_filters(&l.filters)?;
+        let page = self
+            .index()
+            .list_sightings(&l.hash, &l.filters, l.offset, l.limit.clamp(1, MAX_PAGE))
+            .map_err(internal)?;
+        Ok(Reply::Sightings {
+            sightings: page.items,
+            has_more: page.next_offset.is_some(),
+            next_offset: page.next_offset,
+        })
     }
 
     fn check_blob(&self, c: &CheckBlob) -> Result<Reply, Reply> {
@@ -152,6 +179,21 @@ impl StagedFile {
 impl Drop for StagedFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Most results or Sightings in one page, whatever the request asks for.
+const MAX_PAGE: u32 = 100;
+
+fn check_filters(f: &SearchFilters) -> Result<(), Reply> {
+    let plain = |t: &String| !t.is_empty() && t.len() <= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric());
+    if f.file_types.iter().all(plain) {
+        Ok(())
+    } else {
+        Err(Reply::error(
+            ErrorCode::BadRequest,
+            "file_types must be filename extensions without the dot, e.g. \"pdf\"",
+        ))
     }
 }
 
