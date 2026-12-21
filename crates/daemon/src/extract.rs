@@ -204,7 +204,7 @@ impl Extractor for Pipeline {
         };
         match kind {
             Kind::Pdf { offset: 0 } => job.pdf(file, opts),
-            Kind::Pdf { offset } => job.pdf(&job.from_header(file, offset)?, opts),
+            Kind::Pdf { offset } => job.pdf(&job.copy_from_header(file, offset)?, opts),
             Kind::Image => job.image(file, opts),
         }
     }
@@ -221,7 +221,7 @@ struct Job<'a> {
 impl Job<'_> {
     /// A copy of a PDF without the `offset` bytes before its header, in the
     /// work folder, for tools that expect the header first.
-    fn from_header(&self, file: &Path, offset: u64) -> Result<PathBuf, String> {
+    fn copy_from_header(&self, file: &Path, offset: u64) -> Result<PathBuf, String> {
         let copy = self.work.join("from-header.pdf");
         let mut source = File::open(file).map_err(|e| e.to_string())?;
         source.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
