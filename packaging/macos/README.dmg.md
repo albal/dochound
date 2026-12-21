@@ -14,7 +14,9 @@ runs the installer.
    `~/.local/lib/dochound` and registers the native host for Thunderbird.
    No admin password is needed.
 
-3. Install the DocHound add-on in Thunderbird and restart Thunderbird.
+3. Download `dochound-<version>.xpi` from the same release. In Thunderbird,
+   open **Tools → Add-ons and Themes**, choose **Install Add-on From File**
+   from the gear menu and pick it. Then restart Thunderbird.
 
 Your Index is kept in `~/Library/Application Support/dochound`.
 
