@@ -107,10 +107,12 @@ name = "dochound-shim"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "dochound-daemon",
  "dochound-protocol",
  "nix",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
