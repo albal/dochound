@@ -1,16 +1,19 @@
-// The add-on indexing core. Given a message or a folder, it hashes each
-// Attachment, records a Sighting for it, and sends the bytes as a Blob only
-// when the daemon doesn't already know the Blob (ADR-0001).
+// The add-on indexing core. Given a message or a folder, it decides whether
+// to skip each Attachment (./skips.js), hashes the rest, records a Sighting
+// for each, and sends the bytes as a Blob only when the daemon doesn't
+// already know the Blob (ADR-0001). A skipped Attachment is recorded as a
+// Skipped Sighting and its bytes are never read.
 //
 // It depends only on injected interfaces, so tests can fake them:
-// - `messages`: `listAttachments(id)`, `getAttachmentFile(id, partName)`,
-//   `list(folderId)`, `continueList(listId)`
+// - `messages`: `getFull(id, {decrypt})`, `listAttachments(id)`,
+//   `getAttachmentFile(id, partName)`, `list(folderId)`, `continueList(listId)`
 // - `accounts`: `get(accountId)`
 // - `daemon`: `request(body)` from ./daemon-client.js
 
 import { sha256Hex, toBase64 } from "./bytes.js";
 import { DaemonError } from "./daemon-client.js";
 import { messageIdOf } from "./message-id.js";
+import { encryptedPart, fileTypeOf, skipReason } from "./skips.js";
 
 /** Raw bytes per Upload Blob chunk (about 683 KB once base64-encoded). */
 export const CHUNK_SIZE = 512 * 1024;
@@ -25,17 +28,6 @@ export function accountKey(account) {
   const email = account.identities?.[0]?.email?.trim();
   const who = email || account.name.trim();
   return `${who.toLowerCase()}/${account.type}`;
-}
-
-// The types the daemon can extract: PDFs, and images it OCRs. Matched by MIME
-// type or, since mailers often send application/octet-stream, by extension.
-// TODO(#6): apply the file-type allow and deny settings on top of this.
-const SUPPORTED_TYPES = new Set(["application/pdf", "image/png", "image/jpeg", "image/webp", "image/tiff"]);
-const SUPPORTED_EXTENSIONS = /\.(pdf|png|jpe?g|webp|tiff?)$/i;
-
-function isSupported(attachment) {
-  const type = (attachment.contentType ?? "").split(";")[0].trim().toLowerCase();
-  return SUPPORTED_TYPES.has(type) || SUPPORTED_EXTENSIONS.test(attachment.name ?? "");
 }
 
 /**
@@ -86,32 +78,62 @@ export function createIndexer({ messages, accounts, daemon }) {
     return accountCache.get(accountId);
   }
 
-  async function indexMessage(header) {
-    const account = await accountFor(header.folder.accountId);
-    const attachments = (await messages.listAttachments(header.id)).filter(isSupported);
-    const { message_id, synthetic } = await messageIdOf(header);
-    const summary = { sightings: 0, uploaded: 0, indexed: 0, failed: [] };
+  /** The daemon's Settings, which hold the skip settings and opt-ins. */
+  async function currentSettings() {
+    const { result, ...settings } = await daemon.request({ op: "get_settings" });
+    return settings;
+  }
 
+  async function indexMessage(header, settings) {
+    const account = await accountFor(header.folder.accountId);
+    const { message_id, synthetic } = await messageIdOf(header);
+    const summary = { sightings: 0, skipped: 0, uploaded: 0, indexed: 0, failed: [] };
+    const sighting = (attachment) => ({
+      op: "record_sighting",
+      account,
+      message_id,
+      synthetic,
+      part_name: attachment.partName,
+      filename: attachment.name,
+      subject: header.subject ?? "",
+      author: header.author ?? "",
+      date: new Date(header.date).getTime(),
+      // The folder path, not its id: an id changes when the folder is renamed.
+      folder: header.folder.path,
+    });
+    const recordSkip = async (attachment, reason) => {
+      await daemon.request({ ...sighting(attachment), skip_reason: reason });
+      summary.sightings++;
+      summary.skipped++;
+    };
+
+    // Listing or reading the Attachments of an encrypted message decrypts it,
+    // so look first without decrypting. Unless the Account opted in, the
+    // whole message is one Skipped Sighting for its encrypted part: even the
+    // Attachments' names are encrypted.
+    const encrypted = encryptedPart(await messages.getFull(header.id, { decrypt: false }));
+    if (encrypted) {
+      const part = { partName: encrypted.partName, name: encrypted.name || "encrypted message", contentType: encrypted.contentType };
+      const reason = skipReason({ attachment: part, encrypted: true, account: account.key }, settings);
+      if (reason) {
+        await recordSkip(part, reason);
+        return summary;
+      }
+    }
+
+    const attachments = (await messages.listAttachments(header.id)).filter((a) => fileTypeOf(a));
     for (const attachment of attachments) {
       try {
+        const reason = skipReason({ attachment, encrypted: !!encrypted, account: account.key }, settings);
+        if (reason) {
+          await recordSkip(attachment, reason);
+          continue;
+        }
         const file = await messages.getAttachmentFile(header.id, attachment.partName);
         const bytes = new Uint8Array(await file.arrayBuffer());
         const hash = await sha256Hex(bytes);
         const { known } = await daemon.request({ op: "check_blob", hash });
-        await daemon.request({
-          op: "record_sighting",
-          account,
-          message_id,
-          synthetic,
-          part_name: attachment.partName,
-          hash,
-          filename: attachment.name,
-          subject: header.subject ?? "",
-          author: header.author ?? "",
-          date: new Date(header.date).getTime(),
-          // The folder path, not its id: an id changes when the folder is renamed.
-          folder: header.folder.path,
-        });
+        await daemon.request({ ...sighting(attachment), hash });
         summary.sightings++;
         if (!known) {
           summary.uploaded++;
@@ -133,12 +155,16 @@ export function createIndexer({ messages, accounts, daemon }) {
    * Message-ID and the rest carry on; losing the native host stops the run.
    */
   async function indexList(list) {
-    const total = { messages: 0, sightings: 0, uploaded: 0, indexed: 0, failed: [] };
+    const total = { messages: 0, sightings: 0, skipped: 0, uploaded: 0, indexed: 0, failed: [] };
+    let settings = null;
     for await (const header of allMessages(messages, list)) {
       total.messages++;
       try {
-        const summary = await indexMessage(header);
+        // Read once per run, when there is a message to index.
+        settings ??= await currentSettings();
+        const summary = await indexMessage(header, settings);
         total.sightings += summary.sightings;
+        total.skipped += summary.skipped;
         total.uploaded += summary.uploaded;
         total.indexed += summary.indexed;
         total.failed.push(...summary.failed);
@@ -156,23 +182,30 @@ export function createIndexer({ messages, accounts, daemon }) {
     /**
      * Index folder: indexes every message in a MailFolder (from the folder
      * pane menu), paging through the whole folder. Subfolders are not included.
-     * @returns {Promise<{messages: number, sightings: number, uploaded: number,
-     *   indexed: number, failed: {filename: string, error: string}[]}>}
+     * @returns {Promise<{messages: number, sightings: number, skipped: number,
+     *   uploaded: number, indexed: number, failed: {filename: string, error: string}[]}>}
      */
     async indexFolder(folder) {
       return indexList(await messages.list(folder.id));
     },
 
     /**
-     * Indexes the Attachments of one message (a Thunderbird MessageHeader).
-     * For each Attachment it hashes the bytes, asks Check Blob, records the
-     * Sighting, and sends the bytes only when the daemon doesn't know the Blob.
-     * @returns {Promise<{sightings: number, uploaded: number, indexed: number,
-     *   failed: {filename: string, error: string}[]}>} `uploaded` counts
-     *   Attachments whose bytes were sent; `indexed` those whose Blob is now
-     *   known to the daemon (queued, extracting or indexed), whether sent or
-     *   already there. A Job that fails later shows in Status, not here.
+     * Indexes the Attachments of one message (a Thunderbird MessageHeader)
+     * under the daemon's current settings. An Attachment that is skipped
+     * (encrypted, too large, excluded file type) is recorded as a Skipped
+     * Sighting without reading its bytes. For each other Attachment it
+     * hashes the bytes, asks Check Blob, records the Sighting, and sends the
+     * bytes only when the daemon doesn't know the Blob.
+     * @returns {Promise<{sightings: number, skipped: number, uploaded: number,
+     *   indexed: number, failed: {filename: string, error: string}[]}>}
+     *   `sightings` counts every Sighting recorded, `skipped` the Skipped
+     *   Sightings among them; `uploaded` counts Attachments whose bytes were
+     *   sent; `indexed` those whose Blob is now known to the daemon (queued,
+     *   extracting or indexed), whether sent or already there. A Job that
+     *   fails later shows in Status, not here.
      */
-    indexMessage,
+    async indexMessage(header) {
+      return indexMessage(header, await currentSettings());
+    },
   };
 }
