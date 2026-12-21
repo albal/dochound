@@ -41,7 +41,9 @@ export function describeSkipped(skipped) {
 /**
  * The toolbar badge for a Status reply: the number of Jobs still to do
  * (queued plus extracting), "!" when nothing is left to do but some Jobs
- * have failed, and a pause sign while the queue is paused. The title lists
+ * have failed that a retry could fix, and a pause sign while the queue is
+ * paused. Jobs that failed permanently (the Attachment can never be read)
+ * are counted in the title but don't raise "!". The title lists
  * every Job count and, on lines of their own, the Skipped Sightings by
  * reason and any embedding rebuild's progress; neither changes the badge
  * text, since they are not Jobs to do or failures.
@@ -49,11 +51,13 @@ export function describeSkipped(skipped) {
  */
 export function badgeFor({ jobs, paused, skipped, visual }) {
   const todo = jobs.queued + jobs.extracting;
-  let text = todo ? short(todo) : jobs.failed ? "!" : "";
+  const unreadable = jobs.failed_permanently ?? 0;
+  let text = todo ? short(todo) : jobs.failed - unreadable ? "!" : "";
   if (paused && todo) text = `‖${text}`;
   const title =
     `DocHound: ${jobs.queued} queued, ${jobs.extracting} extracting, ` +
     `${jobs.indexed} indexed, ${jobs.failed} failed` +
+    (unreadable ? ` (${unreadable} can't be read)` : "") +
     (paused ? " (paused)" : "");
   const lines = [title];
   const skips = describeSkipped(skipped);

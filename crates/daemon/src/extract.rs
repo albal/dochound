@@ -8,6 +8,13 @@
 //!   are kept (`--sidecar` would leave them out);
 //! - PNG, JPEG, WebP and TIFF images go through `tesseract`.
 //!
+//! The type comes from the bytes, not the name. A PDF's `%PDF-` header may
+//! come anywhere in its first 1024 bytes, as PDF readers accept; the bytes
+//! before it are left out of a copy that the tools read. A file that is
+//! neither is refused. An [`ExtractError`] says whether retrying could ever
+//! help: not for a file that isn't a PDF or image, an empty one, a
+//! password-protected or damaged PDF, or an image that can't be decoded.
+//!
 //! Every tool runs at low priority (`nice`, plus `ionice` where it exists) in
 //! its own process group, and the whole Job is bounded by
 //! [`ExtractOptions::timeout`]: on expiry the group is killed. ocrmypdf's own
@@ -15,8 +22,9 @@
 //! this. OCR also refuses PDFs over [`ExtractOptions::page_cap`] pages.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -35,6 +43,42 @@ pub struct Extraction {
     pub method: String,
     /// OCR languages used, such as `eng+deu`. `None` when no OCR ran.
     pub language: Option<String>,
+}
+
+/// Why a Job's extraction failed, for the user, and whether it is
+/// `permanent`: the same bytes can never be extracted, so retrying is
+/// pointless. A missing tool, a timeout or the OCR page cap are not
+/// permanent: installing the tool or changing a setting can fix them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractError {
+    pub message: String,
+    pub permanent: bool,
+}
+
+impl ExtractError {
+    /// A failure no retry can fix.
+    pub fn permanent(message: impl Into<String>) -> Self {
+        ExtractError { message: message.into(), permanent: true }
+    }
+}
+
+/// Any other error is worth retrying.
+impl From<String> for ExtractError {
+    fn from(message: String) -> Self {
+        ExtractError { message, permanent: false }
+    }
+}
+
+impl From<&str> for ExtractError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl fmt::Display for ExtractError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 /// How one Job should extract, taken from the daemon's settings.
@@ -69,7 +113,7 @@ pub trait Extractor: Send + Sync {
     /// Extracts the text of `file`. `mime` is the type the add-on reported,
     /// which may be empty or wrong; sniff the bytes where it matters.
     fn extract(&self, file: &Path, mime: &str, opts: &ExtractOptions)
-        -> Result<Extraction, String>;
+        -> Result<Extraction, ExtractError>;
 }
 
 /// The default pipeline, running the external tools.
@@ -95,9 +139,13 @@ impl Pipeline {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    Pdf,
+    /// A PDF whose `%PDF-` header starts `offset` bytes in.
+    Pdf { offset: u64 },
     Image,
 }
+
+/// How far into a file a PDF's header may start: PDF readers look this far.
+const PDF_HEADER_WINDOW: u64 = 1024;
 
 /// Whether the file is an image (PNG, JPEG, WebP or TIFF) by its bytes.
 pub fn is_image(file: &Path) -> bool {
@@ -105,27 +153,22 @@ pub fn is_image(file: &Path) -> bool {
 }
 
 fn sniff(file: &Path) -> Result<Option<Kind>, String> {
-    let mut magic = [0u8; 12];
-    let mut f = File::open(file).map_err(|e| e.to_string())?;
-    let mut n = 0;
-    while n < magic.len() {
-        match f.read(&mut magic[n..]).map_err(|e| e.to_string())? {
-            0 => break,
-            k => n += k,
-        }
-    }
-    let m = &magic[..n];
+    let mut head = Vec::new();
+    File::open(file)
+        .and_then(|f| f.take(PDF_HEADER_WINDOW).read_to_end(&mut head))
+        .map_err(|e| e.to_string())?;
+    let m = &head[..];
     Ok(if m.starts_with(b"%PDF-") {
-        Some(Kind::Pdf)
+        Some(Kind::Pdf { offset: 0 })
     } else if m.starts_with(b"\x89PNG\r\n\x1a\n")
         || m.starts_with(b"\xff\xd8\xff")
         || m.starts_with(b"II*\0")
         || m.starts_with(b"MM\0*")
-        || (m.len() == 12 && &m[..4] == b"RIFF" && &m[8..12] == b"WEBP")
+        || (m.len() >= 12 && &m[..4] == b"RIFF" && &m[8..12] == b"WEBP")
     {
         Some(Kind::Image)
     } else {
-        None
+        m.windows(5).position(|w| w == b"%PDF-").map(|i| Kind::Pdf { offset: i as u64 })
     })
 }
 
@@ -134,8 +177,18 @@ fn sniff(file: &Path) -> Result<Option<Kind>, String> {
 pub const WORK_DIR_PREFIX: &str = "job-";
 
 impl Extractor for Pipeline {
-    fn extract(&self, file: &Path, mime: &str, opts: &ExtractOptions) -> Result<Extraction, String> {
-        let kind = sniff(file)?.ok_or_else(|| format!("no extractor for this file type ({mime})"))?;
+    fn extract(&self, file: &Path, mime: &str, opts: &ExtractOptions) -> Result<Extraction, ExtractError> {
+        let kind = match sniff(file)? {
+            Some(kind) => kind,
+            None if std::fs::metadata(file).is_ok_and(|m| m.len() == 0) => {
+                return Err(ExtractError::permanent("the attachment is empty"));
+            }
+            None => {
+                return Err(ExtractError::permanent(format!(
+                    "not a PDF or image: its bytes are neither, whatever its name or type ({mime}) says"
+                )));
+            }
+        };
         // Tool output goes to files beside the staged Blob (a private
         // directory) and is deleted with this directory.
         let parent = file.parent().unwrap_or(Path::new("."));
@@ -150,7 +203,8 @@ impl Extractor for Pipeline {
             timeout: opts.timeout,
         };
         match kind {
-            Kind::Pdf => job.pdf(file, opts),
+            Kind::Pdf { offset: 0 } => job.pdf(file, opts),
+            Kind::Pdf { offset } => job.pdf(&job.copy_from_header(file, offset)?, opts),
             Kind::Image => job.image(file, opts),
         }
     }
@@ -165,7 +219,18 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    fn pdf(&self, file: &Path, opts: &ExtractOptions) -> Result<Extraction, String> {
+    /// A copy of a PDF without the `offset` bytes before its header, in the
+    /// work folder, for tools that expect the header first.
+    fn copy_from_header(&self, file: &Path, offset: u64) -> Result<PathBuf, String> {
+        let copy = self.work.join("from-header.pdf");
+        let mut source = File::open(file).map_err(|e| e.to_string())?;
+        source.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        let mut target = File::create(&copy).map_err(|e| e.to_string())?;
+        std::io::copy(&mut source, &mut target).map_err(|e| format!("cannot copy the PDF: {e}"))?;
+        Ok(copy)
+    }
+
+    fn pdf(&self, file: &Path, opts: &ExtractOptions) -> Result<Extraction, ExtractError> {
         let pages = self.page_count(file)?;
         if !opts.force_ocr {
             let text = self.pdftotext(file)?;
@@ -178,7 +243,8 @@ impl Job<'_> {
             return Err(format!(
                 "the PDF has {pages} pages, more than the OCR page cap of {}",
                 opts.page_cap
-            ));
+            )
+            .into());
         }
         let ocrmypdf = self.require("ocrmypdf", "install the ocrmypdf package")?;
         self.require("tesseract", "install tesseract-ocr")?;
@@ -192,46 +258,56 @@ impl Job<'_> {
             .arg(&output);
         let run = self.run("ocrmypdf", cmd)?;
         if !run.status.success() {
-            return Err(failure("ocrmypdf", &run, ocrmypdf_hint(run.status)));
+            let error = failure("ocrmypdf", &run, ocrmypdf_hint(run.status));
+            // 2: the input is damaged; 8: it is encrypted.
+            return Err(match run.status.code() {
+                Some(2 | 8) => ExtractError::permanent(error),
+                _ => error.into(),
+            });
         }
         let text = self.pdftotext(&output)?;
         Ok(Extraction { text, method: "ocrmypdf".into(), language: Some(languages) })
     }
 
-    fn image(&self, file: &Path, opts: &ExtractOptions) -> Result<Extraction, String> {
+    fn image(&self, file: &Path, opts: &ExtractOptions) -> Result<Extraction, ExtractError> {
         let tesseract = self.require("tesseract", "install tesseract-ocr")?;
         let languages = opts.languages.join("+");
         let mut cmd = self.command(&tesseract);
         cmd.arg(file).arg("-").args(["-l", &languages]);
         let run = self.run("tesseract", cmd)?;
         if !run.status.success() {
-            return Err(failure("tesseract", &run, ""));
+            // Leptonica could not decode the image: no retry will. Other
+            // failures, such as missing language data, can be fixed.
+            if run.stderr.contains("pix not read") {
+                return Err(ExtractError::permanent(failure("tesseract", &run, "the image is damaged")));
+            }
+            return Err(failure("tesseract", &run, "").into());
         }
         Ok(Extraction { text: run.stdout, method: "tesseract".into(), language: Some(languages) })
     }
 
-    fn page_count(&self, file: &Path) -> Result<u32, String> {
+    fn page_count(&self, file: &Path) -> Result<u32, ExtractError> {
         let pdfinfo = self.require("pdfinfo", "install poppler-utils")?;
         let mut cmd = self.command(&pdfinfo);
         cmd.arg(file);
         let run = self.run("pdfinfo", cmd)?;
         if !run.status.success() {
-            return Err(failure("pdfinfo", &run, "the PDF is damaged or not a PDF"));
+            return Err(unreadable_pdf("pdfinfo", &run));
         }
         run.stdout
             .lines()
             .find_map(|l| l.strip_prefix("Pages:"))
             .and_then(|n| n.trim().parse().ok())
-            .ok_or_else(|| "pdfinfo did not report a page count".to_string())
+            .ok_or_else(|| "pdfinfo did not report a page count".into())
     }
 
-    fn pdftotext(&self, file: &Path) -> Result<String, String> {
+    fn pdftotext(&self, file: &Path) -> Result<String, ExtractError> {
         let pdftotext = self.require("pdftotext", "install poppler-utils")?;
         let mut cmd = self.command(&pdftotext);
         cmd.args(["-enc", "UTF-8", "-q"]).arg(file).arg("-");
         let run = self.run("pdftotext", cmd)?;
         if !run.status.success() {
-            return Err(failure("pdftotext", &run, "the PDF is damaged or not a PDF"));
+            return Err(unreadable_pdf("pdftotext", &run));
         }
         Ok(run.stdout)
     }
@@ -350,6 +426,15 @@ fn failure(tool: &str, run: &Run, hint: &str) -> String {
         msg += &format!(": {}", tail.trim());
     }
     msg
+}
+
+/// A poppler tool could not open the PDF: it is password-protected, or
+/// damaged. Either way the same bytes will never open.
+fn unreadable_pdf(tool: &str, run: &Run) -> ExtractError {
+    if run.stderr.contains("Incorrect password") {
+        return ExtractError::permanent("the PDF is password-protected");
+    }
+    ExtractError::permanent(failure(tool, run, "the PDF is damaged or not a PDF"))
 }
 
 /// Explains ocrmypdf's documented exit codes.

@@ -193,8 +193,10 @@ function renderStatus({ jobs, paused: isPaused, recent_errors: errors, skipped, 
   const skips = describeSkipped(skipped);
   skipCounts.hidden = !skips;
   skipCounts.textContent = skips ? `Skipped attachments: ${skips}` : "";
+  const unreadable = jobs.failed_permanently ?? 0;
   jobCounts.textContent =
     `${jobs.queued} queued · ${jobs.extracting} extracting · ${jobs.indexed} indexed · ${jobs.failed} failed` +
+    (unreadable ? ` (${unreadable} can't be read)` : "") +
     (paused ? " · paused" : "");
   pauseButton.textContent = paused ? "Resume indexing" : "Pause indexing";
   failedJobs.hidden = errors.length === 0;
@@ -204,7 +206,12 @@ function renderStatus({ jobs, paused: isPaused, recent_errors: errors, skipped, 
       item.querySelector(".filename").textContent = job.filename || job.hash.slice(0, 12);
       item.querySelector(".error").textContent = job.error;
       const retry = item.querySelector(".retry");
-      if (job.sighting) {
+      if (job.permanent) {
+        // The same bytes will always fail: nothing to retry.
+        item.classList.add("permanent");
+        item.title = "This attachment can't be read, so retrying won't help";
+        retry.remove();
+      } else if (job.sighting) {
         retry.addEventListener("click", () => resend("retry_job", { hash: job.hash, sighting: job.sighting }, retry, "Queued"));
       } else {
         retry.disabled = true;

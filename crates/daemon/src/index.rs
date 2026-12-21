@@ -34,7 +34,8 @@ CREATE TABLE blobs (
     staging    TEXT,                    -- staging file of a queued or extracting Job
     force_ocr  INTEGER NOT NULL DEFAULT 0,
     queued_at  INTEGER,
-    failed_at  INTEGER
+    failed_at  INTEGER,
+    failed_permanently INTEGER NOT NULL DEFAULT 0  -- the failed Job can never succeed
 );
 CREATE INDEX blobs_job_state ON blobs(job_state);
 
@@ -134,6 +135,19 @@ const NEEDS_EMBEDDING: &str =
 const HAS_LOCATED_SIGHTING: &str = "EXISTS (SELECT 1 FROM sightings s JOIN locations l ON l.sighting_id = s.id
     WHERE s.hash = b.hash)";
 
+/// Adds `column` to `table` in an Index made before it existed.
+fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+    }
+    Ok(())
+}
+
 /// Version 1 ran Jobs inline, so it had no queue columns.
 const MIGRATE_1_TO_2: &str = "
 ALTER TABLE blobs ADD COLUMN staging TEXT;
@@ -217,15 +231,10 @@ impl Index {
         conn.execute_batch(RECONCILE_SCHEMA)?;
         conn.execute_batch(EMBEDDINGS_SCHEMA)?;
         for (column, kind) in EMBEDDING_REBUILD_COLUMNS {
-            let exists: bool = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('image_embeddings') WHERE name = ?1)",
-                [column],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                conn.execute_batch(&format!("ALTER TABLE image_embeddings ADD COLUMN {column} {kind}"))?;
-            }
+            add_column(&conn, "image_embeddings", column, kind)?;
         }
+        // Jobs that failed before this column existed stay worth retrying.
+        add_column(&conn, "blobs", "failed_permanently", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Index { conn })
     }
 
@@ -765,6 +774,11 @@ impl Index {
                 JobState::Failed => counts.failed = n,
             }
         }
+        counts.failed_permanently = self.conn.query_row(
+            "SELECT count(*) FROM blobs WHERE job_state = 'failed' AND failed_permanently",
+            [],
+            |r| r.get(0),
+        )?;
         Ok(counts)
     }
 
@@ -791,21 +805,21 @@ impl Index {
     /// Sighting that still has a Location.
     pub fn recent_errors(&self, limit: usize) -> Result<Vec<JobError>> {
         let mut stmt = self.conn.prepare(
-            "SELECT hash, coalesce(error, ''), coalesce(failed_at, 0) FROM blobs
+            "SELECT hash, coalesce(error, ''), coalesce(failed_at, 0), failed_permanently FROM blobs
              WHERE job_state = 'failed' ORDER BY failed_at DESC, id DESC LIMIT ?1",
         )?;
-        let failed: Vec<(String, String, i64)> = stmt
-            .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let failed: Vec<(String, String, i64, bool)> = stmt
+            .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_>>()?;
         let mut errors = Vec::new();
-        for (hash, error, failed_at) in failed {
+        for (hash, error, failed_at, permanent) in failed {
             let newest = self.passing_sightings(&hash, &SearchFilters::default(), 1, 0)?.pop();
             let sighting = match newest {
                 Some((id, summary)) => Some(self.with_folders(id, summary)?),
                 None => None,
             };
             let filename = sighting.as_ref().map(|s| s.filename.clone()).unwrap_or_default();
-            errors.push(JobError { hash, error, failed_at, filename, sighting });
+            errors.push(JobError { hash, error, failed_at, filename, sighting, permanent });
         }
         Ok(errors)
     }
@@ -842,15 +856,15 @@ impl Index {
         Ok(())
     }
 
-    /// Marks the Job failed with its error. A Blob that had text from an
-    /// earlier Job keeps it, still searchable: text is replaced only once a
-    /// new Job succeeds (ADR-0002).
-    pub fn fail_job(&mut self, hash: &str, error: &str, now_ms: i64) -> Result<()> {
+    /// Marks the Job failed with its error, `permanent` when no retry can
+    /// fix it. A Blob that had text from an earlier Job keeps it, still
+    /// searchable: text is replaced only once a new Job succeeds (ADR-0002).
+    pub fn fail_job(&mut self, hash: &str, error: &str, permanent: bool, now_ms: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE blobs SET job_state = 'failed', error = ?2, failed_at = ?3, staging = NULL,
-                 force_ocr = 0
+                 force_ocr = 0, failed_permanently = ?4
              WHERE hash = ?1",
-            params![hash, error, now_ms],
+            params![hash, error, now_ms, permanent],
         )?;
         Ok(())
     }

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
+use dochound_daemon::extract::{ExtractError, ExtractOptions, Extraction, Extractor};
 use dochound_daemon::visual::{self, Embedder, Target};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
@@ -108,11 +108,11 @@ impl Embedder for FakeImmich {
 struct LabelExtractor;
 
 impl Extractor for LabelExtractor {
-    fn extract(&self, file: &Path, _mime: &str, _opts: &ExtractOptions) -> Result<Extraction, String> {
+    fn extract(&self, file: &Path, _mime: &str, _opts: &ExtractOptions) -> Result<Extraction, ExtractError> {
         let bytes = fs::read(file).map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(bytes.strip_prefix(PNG).unwrap_or(&bytes)).into_owned();
         if text.starts_with("fail") {
-            return Err(format!("could not read {text}"));
+            return Err(format!("could not read {text}").into());
         }
         Ok(Extraction { text, method: "fake".into(), language: None })
     }

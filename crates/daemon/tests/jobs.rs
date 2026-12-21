@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
+use dochound_daemon::extract::{ExtractError, ExtractOptions, Extraction, Extractor};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
@@ -66,7 +66,7 @@ impl Gate {
 struct Gated(Gate);
 
 impl Extractor for Gated {
-    fn extract(&self, file: &Path, _mime: &str, opts: &ExtractOptions) -> Result<Extraction, String> {
+    fn extract(&self, file: &Path, _mime: &str, opts: &ExtractOptions) -> Result<Extraction, ExtractError> {
         let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
         let (lock, cvar) = &*self.0 .0;
         let mut s = lock.lock().unwrap();
@@ -86,7 +86,7 @@ impl Extractor for Gated {
             || (text.starts_with("flaky") && first_time)
             || (text.starts_with("unocrable") && opts.force_ocr);
         if fails {
-            return Err(format!("could not read {text}"));
+            return Err(format!("could not read {text}").into());
         }
         let text = if opts.force_ocr { format!("forced {text}") } else { text };
         Ok(Extraction { text, method: "fake".into(), language: None })
@@ -207,7 +207,7 @@ fn sighting(text: &str) -> RecordSighting {
 }
 
 fn counts(queued: u32, extracting: u32, indexed: u32, failed: u32) -> JobCounts {
-    JobCounts { queued, extracting, indexed, failed }
+    JobCounts { queued, extracting, indexed, failed, failed_permanently: 0 }
 }
 
 const QUEUED: Reply = Reply::BlobUploaded { job: JobState::Queued, error: None };
