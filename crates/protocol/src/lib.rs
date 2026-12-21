@@ -35,6 +35,7 @@ pub struct Envelope<T> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    CheckBlob(CheckBlob),
     RecordSighting(RecordSighting),
     UploadBlob(UploadBlob),
     TextSearch(TextSearch),
@@ -49,6 +50,15 @@ pub struct Account {
     /// so it is only a hint for finding the account again.
     #[serde(default)]
     pub id_hint: Option<String>,
+}
+
+/// Check Blob: does the daemon already have this Blob's bytes? The add-on
+/// asks before sending any bytes (ADR-0001) and uploads only when the reply
+/// says `known: false`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckBlob {
+    /// SHA-256 of the Attachment bytes, lowercase hex.
+    pub hash: String,
 }
 
 /// Record Sighting: one Attachment seen in one message of one Account.
@@ -120,6 +130,15 @@ fn default_limit() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
+    /// The answer to Check Blob. `known` is true when the daemon has the
+    /// Blob's bytes and its Job is queued, extracting or indexed, so the
+    /// add-on need not send them. A Blob whose Job failed is not known: the
+    /// add-on sends its bytes again, which retries the Job.
+    BlobChecked {
+        known: bool,
+        /// The Blob's Job state, or `None` when the daemon has never had its bytes.
+        job: Option<JobState>,
+    },
     SightingRecorded {
         /// False when the Sighting already existed (it may have gained a Location).
         created: bool,

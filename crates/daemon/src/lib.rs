@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
-use dochound_protocol::{ErrorCode, JobState, RecordSighting, Reply, Request, UploadBlob};
+use dochound_protocol::{CheckBlob, ErrorCode, JobState, RecordSighting, Reply, Request, UploadBlob};
 use sha2::{Digest, Sha256};
 
 pub mod extract;
@@ -46,6 +46,7 @@ impl Daemon {
 
     pub fn handle(&self, request: Request) -> Reply {
         let result = match request {
+            Request::CheckBlob(c) => self.check_blob(&c),
             Request::RecordSighting(s) => self.record_sighting(&s),
             Request::UploadBlob(u) => self.upload_blob(&u),
             Request::TextSearch(q) => self
@@ -59,6 +60,13 @@ impl Daemon {
 
     fn index(&self) -> std::sync::MutexGuard<'_, Index> {
         self.index.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn check_blob(&self, c: &CheckBlob) -> Result<Reply, Reply> {
+        check_hash_format(&c.hash)?;
+        let job = self.index().blob(&c.hash).map_err(internal)?.map(|b| b.job_state);
+        let known = matches!(job, Some(state) if state != JobState::Failed);
+        Ok(Reply::BlobChecked { known, job })
     }
 
     fn record_sighting(&self, s: &RecordSighting) -> Result<Reply, Reply> {

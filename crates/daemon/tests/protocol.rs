@@ -1,12 +1,16 @@
 //! Seam 1: the daemon's request protocol, against a fresh temporary Index.
 
 use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
+use dochound_daemon::extract::{Extraction, Extractor, Pipeline};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
-    Account, ErrorCode, JobState, Reply, Request, RecordSighting, SearchResult, TextSearch,
-    UploadBlob, MATCH_END, MATCH_START,
+    Account, CheckBlob, ErrorCode, JobState, Reply, Request, RecordSighting, SearchResult,
+    TextSearch, UploadBlob, MATCH_END, MATCH_START,
 };
 use sha2::{Digest, Sha256};
 
@@ -21,9 +25,21 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_extractor(Box::new(Pipeline::default()))
+    }
+
+    /// A daemon whose extractor counts its runs, so a test can see how many
+    /// times a Blob's text was extracted.
+    fn counting() -> (Self, Arc<AtomicUsize>) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let h = Self::with_extractor(Box::new(Counting { runs: runs.clone(), inner: Pipeline::default() }));
+        (h, runs)
+    }
+
+    fn with_extractor(extractor: Box<dyn Extractor>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::in_dir(dir.path().join("dochound"));
-        let daemon = Daemon::open(&paths).unwrap();
+        let daemon = Daemon::with_extractor(&paths, extractor).unwrap();
         Harness { _dir: dir, paths, daemon, staged: 0 }
     }
 
@@ -54,6 +70,10 @@ impl Harness {
         }))
     }
 
+    fn check(&self, hash: &str) -> Reply {
+        self.daemon.handle(Request::CheckBlob(CheckBlob { hash: hash.to_string() }))
+    }
+
     fn search(&self, query: &str) -> Vec<SearchResult> {
         match self.daemon.handle(Request::TextSearch(TextSearch {
             query: query.into(),
@@ -63,6 +83,18 @@ impl Harness {
             Reply::SearchResults { results, .. } => results,
             other => panic!("expected search results, got {other:?}"),
         }
+    }
+}
+
+struct Counting {
+    runs: Arc<AtomicUsize>,
+    inner: Pipeline,
+}
+
+impl Extractor for Counting {
+    fn extract(&self, file: &Path, mime: &str) -> Result<Extraction, String> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        self.inner.extract(file, mime)
     }
 }
 
@@ -256,4 +288,164 @@ fn a_file_with_no_extractor_fails_its_job_with_an_error() {
         }
         other => panic!("expected a failed Job, got {other:?}"),
     }
+}
+
+#[test]
+fn check_blob_says_a_blob_is_unknown_until_its_bytes_are_uploaded() {
+    let mut h = Harness::new();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    assert_eq!(h.check(&hash), Reply::BlobChecked { known: false, job: None });
+
+    h.record(sighting(&hash, "pcn.pdf"));
+    assert_eq!(
+        h.check(&hash),
+        Reply::BlobChecked { known: false, job: None },
+        "a Sighting alone does not make the Blob known"
+    );
+
+    h.upload(NATIVE_TEXT_PDF);
+    assert_eq!(h.check(&hash), Reply::BlobChecked { known: true, job: Some(JobState::Indexed) });
+}
+
+#[test]
+fn a_blob_whose_job_failed_is_not_known_so_the_addon_sends_it_again() {
+    let mut h = Harness::new();
+    let bytes = b"just some plain text, not a PDF";
+    h.upload(bytes);
+    assert_eq!(
+        h.check(&sha256(bytes)),
+        Reply::BlobChecked { known: false, job: Some(JobState::Failed) }
+    );
+}
+
+#[test]
+fn bytes_that_do_not_match_their_hash_leave_the_blob_unknown() {
+    let mut h = Harness::new();
+    let claimed = sha256(b"something else entirely");
+    let staging = h.stage(NATIVE_TEXT_PDF);
+    h.upload_staged(&claimed, &staging);
+    assert_eq!(h.check(&claimed), Reply::BlobChecked { known: false, job: None });
+    assert_eq!(
+        h.check(&sha256(NATIVE_TEXT_PDF)),
+        Reply::BlobChecked { known: false, job: None },
+        "the daemon's own hash of the bytes must not be recorded either"
+    );
+}
+
+#[test]
+fn check_blob_rejects_a_malformed_hash() {
+    let h = Harness::new();
+    for bad in ["", "ABC", &"A".repeat(64), &"g".repeat(64)] {
+        match h.check(bad) {
+            Reply::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest, "{bad:?}"),
+            other => panic!("expected bad request for {bad:?}, got {other:?}"),
+        }
+    }
+}
+
+/// What the add-on does for one Attachment: Check Blob, record the Sighting,
+/// and upload the bytes only if the Blob is unknown. Returns whether it uploaded.
+fn index_attachment(h: &mut Harness, bytes: &[u8], s: RecordSighting) -> bool {
+    let known = match h.check(&sha256(bytes)) {
+        Reply::BlobChecked { known, .. } => known,
+        other => panic!("expected blob_checked, got {other:?}"),
+    };
+    assert!(matches!(h.record(s), Reply::SightingRecorded { .. }));
+    if !known {
+        h.upload(bytes);
+    }
+    !known
+}
+
+#[test]
+fn a_pdf_forwarded_in_several_messages_is_extracted_once_and_has_several_sightings() {
+    let (mut h, runs) = Harness::counting();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    let uploads: Vec<bool> = ["original@council.example", "fwd-1@home.example", "fwd-2@home.example"]
+        .into_iter()
+        .map(|id| {
+            let s = RecordSighting { message_id: id.into(), ..sighting(&hash, "pcn.pdf") };
+            index_attachment(&mut h, NATIVE_TEXT_PDF, s)
+        })
+        .collect();
+
+    assert_eq!(uploads, vec![true, false, false], "only the first message sends bytes");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let results = h.search("parking");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].other_sightings, 2);
+}
+
+#[test]
+fn identical_bytes_in_two_accounts_are_one_blob_extracted_once() {
+    let (mut h, runs) = Harness::counting();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    let home = sighting(&hash, "pcn.pdf");
+    let work = RecordSighting {
+        account: Account { key: "al@work.example/imap".into(), id_hint: Some("account2".into()) },
+        ..sighting(&hash, "pcn.pdf")
+    };
+
+    assert!(index_attachment(&mut h, NATIVE_TEXT_PDF, home));
+    assert!(!index_attachment(&mut h, NATIVE_TEXT_PDF, work), "the second Account sends no bytes");
+
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let results = h.search("parking");
+    assert_eq!(results.len(), 1, "one Blob, so one result");
+    assert_eq!(
+        results[0].other_sightings, 1,
+        "the same Message-ID and part in another Account is a separate Sighting"
+    );
+}
+
+#[test]
+fn uploading_the_same_bytes_twice_extracts_them_once() {
+    let (mut h, runs) = Harness::counting();
+    h.record(sighting(&sha256(NATIVE_TEXT_PDF), "pcn.pdf"));
+    h.upload(NATIVE_TEXT_PDF);
+    h.upload(NATIVE_TEXT_PDF);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_same_message_in_inbox_all_mail_and_a_label_is_one_sighting_with_three_locations() {
+    let mut h = Harness::new();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    let folders = ["INBOX", "[Gmail]/All Mail", "Receipts/Council"];
+    let created: Vec<Reply> = folders
+        .iter()
+        .map(|f| h.record(RecordSighting { folder: (*f).into(), ..sighting(&hash, "pcn.pdf") }))
+        .collect();
+    h.upload(NATIVE_TEXT_PDF);
+
+    assert_eq!(
+        created,
+        vec![
+            Reply::SightingRecorded { created: true },
+            Reply::SightingRecorded { created: false },
+            Reply::SightingRecorded { created: false },
+        ]
+    );
+    let results = h.search("parking");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].other_sightings, 0);
+    assert_eq!(results[0].sighting.folders, vec!["INBOX", "Receipts/Council", "[Gmail]/All Mail"]);
+}
+
+#[test]
+fn re_indexing_a_folder_sends_no_bytes_and_adds_no_sightings() {
+    let (mut h, runs) = Harness::counting();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    let messages = ["a@example.com", "b@example.com"];
+    for pass in 0..2 {
+        for id in messages {
+            let s = RecordSighting { message_id: id.into(), ..sighting(&hash, "pcn.pdf") };
+            let uploaded = index_attachment(&mut h, NATIVE_TEXT_PDF, s);
+            assert_eq!(uploaded, pass == 0 && id == messages[0], "pass {pass}, {id}");
+        }
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let results = h.search("parking");
+    assert_eq!(results[0].other_sightings, 1);
+    assert_eq!(results[0].sighting.folders, vec!["INBOX"]);
 }
