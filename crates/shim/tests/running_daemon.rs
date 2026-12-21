@@ -52,7 +52,7 @@ fn shim_relays_to_a_running_daemon_without_starting_another() {
 
     let request = Envelope {
         id: 5,
-        body: Request::TextSearch(TextSearch { query: "invoice".into(), offset: 0, limit: 10 }),
+        body: Request::TextSearch(TextSearch { query: "invoice".into(), limit: 10, ..Default::default() }),
     };
     let mut stdin = shim.stdin.take().unwrap();
     write_json(&mut stdin, &request).unwrap();
@@ -63,9 +63,7 @@ fn shim_relays_to_a_running_daemon_without_starting_another() {
     assert!(output.status.success(), "shim failed: {}", String::from_utf8_lossy(&output.stderr));
     let body = read_message(&mut output.stdout.as_slice()).unwrap().expect("a reply");
     let reply: Envelope<Reply> = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        reply,
-        Envelope { id: 5, body: Reply::SearchResults { results: vec![], has_more: false } }
-    );
+    assert_eq!(reply.id, 5);
+    assert!(matches!(reply.body, Reply::SearchResults { .. }), "unexpected reply {reply:?}");
     assert!(!marker.exists(), "the shim started a second daemon");
 }

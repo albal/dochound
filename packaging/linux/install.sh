@@ -38,7 +38,7 @@ fi
 
 "$PREFIX/dochound-setup" flatpak-enable
 
-for tool in pdftotext ocrmypdf tesseract; do
+for tool in pdftotext ocrmypdf tesseract gs; do
   command -v "$tool" >/dev/null 2>&1 || echo "Note: $tool is not installed; DocHound needs it to read some attachments."
 done
 
