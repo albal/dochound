@@ -38,6 +38,11 @@
     <div class="job-controls">
       <button type="button" id="pause">Pause indexing</button>
       <label>Jobs at once <input id="concurrency" type="number" min="1" max="16" step="1"></label>
+      <form id="ocr-form">
+        <label title="Tesseract language codes, separated by commas, such as eng, deu or chi_sim. Each needs its tesseract language pack installed.">OCR languages <input id="ocr-languages" type="text" placeholder="eng" required></label>
+        <button type="submit">Save</button>
+        <span id="ocr-error" role="alert"></span>
+      </form>
     </div>
     <p id="skip-counts" role="status" hidden></p>
     <details id="failed-jobs" hidden>

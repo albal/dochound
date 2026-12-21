@@ -4,7 +4,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { badgeFor, createJobActions, createStatusPoller, describeSkipped } from "../core/jobs.js";
+import {
+  badgeFor,
+  createJobActions,
+  createStatusPoller,
+  describeSkipped,
+  ocrLanguagesText,
+  ocrLanguagesUpdate,
+} from "../core/jobs.js";
 import { connectDaemon } from "../core/daemon-client.js";
 import { sha256Hex } from "../core/bytes.js";
 import { createMessageOpener } from "../core/open-message.js";
@@ -240,4 +247,19 @@ test("a daemon refusal, such as a Blob still extracting, is passed on", async ()
   });
   const { actions, target } = await actionsSetup({ port });
   await assert.rejects(actions.resend(target, { forceOcr: true }), (e) => e.code === "busy");
+});
+
+// The OCR languages field in the search tab's settings.
+
+test("the OCR languages field shows the codes as a comma-separated list", () => {
+  assert.equal(ocrLanguagesText(["eng", "deu", "chi_sim"]), "eng, deu, chi_sim");
+});
+
+test("the OCR languages field becomes a Settings update, accepting commas or spaces", () => {
+  assert.deepEqual(ocrLanguagesUpdate(" eng,deu  chi_sim, eng "), { ocr_languages: ["eng", "deu", "chi_sim"] });
+});
+
+test("the OCR languages field refuses an empty list and codes tesseract would not know", () => {
+  assert.throws(() => ocrLanguagesUpdate(" , "), /at least one/i);
+  assert.throws(() => ocrLanguagesUpdate("eng, de-DE"), /"de-DE"/);
 });

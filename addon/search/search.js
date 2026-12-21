@@ -2,7 +2,7 @@
 // matching message.
 
 import { accountKey } from "../core/indexer.js";
-import { describeSkipped } from "../core/jobs.js";
+import { describeSkipped, ocrLanguagesText, ocrLanguagesUpdate } from "../core/jobs.js";
 import { newMailUpdate } from "../core/new-mail.js";
 import { buildFilters, folderPaths, othersLabel } from "../core/search-request.js";
 import { immichUpdate, searchMessage, visualStatusText } from "../core/visual.js";
@@ -21,6 +21,9 @@ const cardTemplate = document.getElementById("result-card");
 const jobCounts = document.getElementById("job-counts");
 const pauseButton = document.getElementById("pause");
 const concurrencyInput = document.getElementById("concurrency");
+const ocrForm = document.getElementById("ocr-form");
+const ocrLanguagesInput = document.getElementById("ocr-languages");
+const ocrError = document.getElementById("ocr-error");
 const failedJobs = document.getElementById("failed-jobs");
 const errorList = document.getElementById("error-list");
 const errorTemplate = document.getElementById("error-item");
@@ -215,6 +218,7 @@ async function refreshStatus() {
     renderStatus(await browser.runtime.sendMessage({ type: "status" }));
     const settings = await browser.runtime.sendMessage({ type: "get_settings" });
     concurrencyInput.value = settings.concurrency;
+    if (!ocrForm.contains(document.activeElement)) ocrLanguagesInput.value = ocrLanguagesText(settings.ocr_languages);
     if (settings.immich && !immichForm.contains(document.activeElement)) {
       document.getElementById("immich-enabled").checked = settings.immich.enabled;
       document.getElementById("immich-endpoint").value = settings.immich.endpoint;
@@ -256,6 +260,20 @@ pauseButton.addEventListener("click", () => updateJobSettings({ paused: !paused 
 concurrencyInput.addEventListener("change", () => {
   const n = Number(concurrencyInput.value);
   if (Number.isInteger(n) && n >= 1) updateJobSettings({ concurrency: n });
+});
+
+ocrForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  ocrError.textContent = "";
+  let update;
+  try {
+    update = ocrLanguagesUpdate(ocrLanguagesInput.value);
+  } catch (e) {
+    ocrError.textContent = e.message;
+    return;
+  }
+  ocrLanguagesInput.blur();
+  updateJobSettings(update);
 });
 
 // What to skip: the size limit, file types and the per-Account opt-ins for

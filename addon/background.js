@@ -267,9 +267,14 @@ browser.runtime.onMessage.addListener((message) => {
     case "get_settings":
       return getDaemon().request({ op: "get_settings" });
     case "update_jobs_settings":
-      // Only the Job queue settings are changed from the search tab.
+      // Only the Job queue settings and OCR languages are changed here.
       return thenFollowJobs(
-        getDaemon().request({ op: "update_settings", paused: message.paused, concurrency: message.concurrency }),
+        getDaemon().request({
+          op: "update_settings",
+          paused: message.paused,
+          concurrency: message.concurrency,
+          ocr_languages: message.ocr_languages,
+        }),
       );
     case "update_skip_settings": {
       // Only the skip settings and per-Account opt-ins are changed here.

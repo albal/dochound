@@ -1,5 +1,5 @@
-// Jobs as the add-on sees them: the status badge, live status polling, and
-// retrying or re-extracting a Blob.
+// Jobs as the add-on sees them: the status badge, live status polling, the
+// OCR languages setting, and retrying or re-extracting a Blob.
 //
 // The daemon keeps no bytes once a Job has ended, so a retry or a forced
 // re-extraction fetches the Attachment again through one of the Blob's
@@ -97,10 +97,28 @@ export function createStatusPoller({ daemon, onStatus, onError = () => {}, inter
   };
 }
 
+/** The `ocr_languages` setting as the search tab shows it: "eng, deu". */
+export function ocrLanguagesText(languages) {
+  return languages.join(", ");
+}
+
 /**
- * Retry and re-extract actions on a Blob, given as `{hash, sighting}`: a
- * Text Search result or a Status `recent_errors` entry.
+ * The Settings update for the OCR languages field: tesseract language
+ * codes, such as `eng` or `chi_sim`, separated by commas or spaces. Throws
+ * an Error saying what is wrong.
  */
+export function ocrLanguagesUpdate(text) {
+  const languages = [];
+  for (const code of String(text ?? "").split(/[\s,]+/).filter(Boolean)) {
+    if (!/^[A-Za-z0-9_]{1,32}$/.test(code)) {
+      throw new Error(`"${code}" is not a tesseract language code, such as eng or chi_sim`);
+    }
+    if (!languages.includes(code)) languages.push(code);
+  }
+  if (!languages.length) throw new Error("Give at least one OCR language, such as eng");
+  return { ocr_languages: languages };
+}
+
 /**
  * Fetches a Blob's Attachment again through one of its Sightings, checking
  * it still has the Blob's bytes. Rejects if the message is gone or its
@@ -118,6 +136,10 @@ export async function fetchBlob({ messages, locate }, { hash, sighting }) {
   return { mime: file.type, bytes };
 }
 
+/**
+ * Retry and re-extract actions on a Blob, given as `{hash, sighting}`: a
+ * Text Search result or a Status `recent_errors` entry.
+ */
 export function createJobActions({ messages, locate, daemon }) {
   return {
     /**

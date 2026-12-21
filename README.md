@@ -53,7 +53,7 @@ The shim starts `dochound-daemon` (from the same directory) when it isn't alread
 
 A PDF whose own text has at least `text_density_threshold` non-whitespace characters per page (default 50) is read with `pdftotext`. Any other PDF is OCR'd with `ocrmypdf --skip-text` and the result read with `pdftotext`, so pages that already had text keep it. PNG, JPEG, WebP and TIFF images go through `tesseract` (WebP only if tesseract's Leptonica was built with libwebp; `tesseract --version` lists `libwebp`). Result cards show which method was used.
 
-Every tool runs under `nice` (and `ionice -c 3` where it exists) in its own process group. A Job that runs past `job_timeout_secs` (default 600) has its process group killed and fails; a PDF with more than `ocr_page_cap` pages (default 200) fails without OCR. OCR uses `ocr_languages` (default `["eng"]`). All four are daemon settings, read with `{"op": "get_settings"}` and changed with `{"op": "update_settings", ...}`, and stored in the Index. A missing tool fails the Job with an error naming it.
+Every tool runs under `nice` (and `ionice -c 3` where it exists) in its own process group. A Job that runs past `job_timeout_secs` (default 600) has its process group killed and fails; a PDF with more than `ocr_page_cap` pages (default 200) fails without OCR. OCR uses `ocr_languages` (default `["eng"]`), which the search tab's **OCR languages** field shows and changes as a comma-separated list of tesseract codes. All four are daemon settings, read with `{"op": "get_settings"}` and changed with `{"op": "update_settings", ...}`, and stored in the Index. A missing tool fails the Job with an error naming it.
 
 ## Jobs
 
