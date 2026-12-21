@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor, Pipeline};
 use dochound_daemon::Daemon;
@@ -15,6 +16,8 @@ use dochound_protocol::{
 use sha2::{Digest, Sha256};
 
 const NATIVE_TEXT_PDF: &[u8] = include_bytes!("../../../testdata/native-text.pdf");
+
+const QUEUED: Reply = Reply::BlobUploaded { job: JobState::Queued, error: None };
 
 struct Harness {
     _dir: tempfile::TempDir,
@@ -62,12 +65,30 @@ impl Harness {
         (reply, staging)
     }
 
+    /// Uploads staged bytes and waits for the Job queue to settle.
     fn upload_staged(&self, hash: &str, staging: &str) -> Reply {
-        self.daemon.handle(Request::UploadBlob(UploadBlob {
+        let reply = self.daemon.handle(Request::UploadBlob(UploadBlob {
             hash: hash.to_string(),
             mime: "application/pdf".into(),
             staging: staging.to_string(),
-        }))
+            force_ocr: false,
+        }));
+        self.wait_for_jobs();
+        reply
+    }
+
+    /// Waits until no Job is queued or extracting.
+    fn wait_for_jobs(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match self.daemon.handle(Request::Status) {
+                Reply::Status { jobs, .. } if jobs.queued + jobs.extracting == 0 => return,
+                Reply::Status { .. } => {}
+                other => panic!("expected status, got {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "Jobs did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn check(&self, hash: &str) -> Reply {
@@ -139,7 +160,7 @@ fn uploaded_native_text_pdf_is_found_by_its_words() {
         Reply::SightingRecorded { created: true }
     );
     let (reply, _) = h.upload(NATIVE_TEXT_PDF);
-    assert_eq!(reply, Reply::BlobUploaded { job: JobState::Indexed, error: None });
+    assert_eq!(reply, QUEUED);
 
     let results = h.search("parking");
     assert_eq!(results.len(), 1);
@@ -263,7 +284,7 @@ fn a_sighting_recorded_after_its_upload_is_searchable() {
     let mut h = Harness::new();
     let hash = sha256(NATIVE_TEXT_PDF);
     let (reply, _) = h.upload(NATIVE_TEXT_PDF);
-    assert_eq!(reply, Reply::BlobUploaded { job: JobState::Indexed, error: None });
+    assert_eq!(reply, QUEUED);
     assert!(h.search("parking").is_empty(), "a Blob with no Sighting is not a result");
 
     h.record(sighting(&hash, "council-letter.pdf"));
@@ -287,8 +308,9 @@ fn a_file_with_no_extractor_fails_its_job_with_an_error() {
     let mut h = Harness::new();
     let bytes = b"just some plain text, not a PDF";
     h.record(sighting(&sha256(bytes), "notes.txt"));
-    match h.upload(bytes).0 {
-        Reply::BlobUploaded { job: JobState::Failed, error: Some(e) } => {
+    assert_eq!(h.upload(bytes).0, QUEUED);
+    match h.check(&sha256(bytes)) {
+        Reply::BlobChecked { known: false, job: Some(JobState::Failed), error: Some(e) } => {
             assert!(e.contains("no extractor"), "{e}")
         }
         other => panic!("expected a failed Job, got {other:?}"),
@@ -299,17 +321,17 @@ fn a_file_with_no_extractor_fails_its_job_with_an_error() {
 fn check_blob_says_a_blob_is_unknown_until_its_bytes_are_uploaded() {
     let mut h = Harness::new();
     let hash = sha256(NATIVE_TEXT_PDF);
-    assert_eq!(h.check(&hash), Reply::BlobChecked { known: false, job: None });
+    assert_eq!(h.check(&hash), Reply::BlobChecked { known: false, job: None, error: None });
 
     h.record(sighting(&hash, "pcn.pdf"));
     assert_eq!(
         h.check(&hash),
-        Reply::BlobChecked { known: false, job: None },
+        Reply::BlobChecked { known: false, job: None, error: None },
         "a Sighting alone does not make the Blob known"
     );
 
     h.upload(NATIVE_TEXT_PDF);
-    assert_eq!(h.check(&hash), Reply::BlobChecked { known: true, job: Some(JobState::Indexed) });
+    assert_eq!(h.check(&hash), Reply::BlobChecked { known: true, job: Some(JobState::Indexed), error: None });
 }
 
 #[test]
@@ -319,7 +341,11 @@ fn a_blob_whose_job_failed_is_not_known_so_the_addon_sends_it_again() {
     h.upload(bytes);
     assert_eq!(
         h.check(&sha256(bytes)),
-        Reply::BlobChecked { known: false, job: Some(JobState::Failed) }
+        Reply::BlobChecked {
+            known: false,
+            job: Some(JobState::Failed),
+            error: Some("no extractor for this file type (application/pdf)".into())
+        }
     );
 }
 
@@ -329,10 +355,10 @@ fn bytes_that_do_not_match_their_hash_leave_the_blob_unknown() {
     let claimed = sha256(b"something else entirely");
     let staging = h.stage(NATIVE_TEXT_PDF);
     h.upload_staged(&claimed, &staging);
-    assert_eq!(h.check(&claimed), Reply::BlobChecked { known: false, job: None });
+    assert_eq!(h.check(&claimed), Reply::BlobChecked { known: false, job: None, error: None });
     assert_eq!(
         h.check(&sha256(NATIVE_TEXT_PDF)),
-        Reply::BlobChecked { known: false, job: None },
+        Reply::BlobChecked { known: false, job: None, error: None },
         "the daemon's own hash of the bytes must not be recorded either"
     );
 }

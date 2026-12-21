@@ -10,7 +10,7 @@ use dochound_daemon::extract::Pipeline;
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
-    Account, ErrorCode, JobState, RecordSighting, Reply, Request, SearchResult, Settings,
+    Account, CheckBlob, ErrorCode, JobState, RecordSighting, Reply, Request, SearchResult, Settings,
     SettingsUpdate, TextSearch, UploadBlob,
 };
 use sha2::{Digest, Sha256};
@@ -46,19 +46,37 @@ impl Harness {
         Harness { _dir: dir, paths, daemon, staged: 0 }
     }
 
-    /// Records a Sighting for `bytes` and uploads them, as the add-on would.
+    /// Records a Sighting for `bytes` and uploads them, as the add-on would,
+    /// then waits for the Job and returns Check Blob's answer.
     fn index(&mut self, bytes: &[u8], filename: &str, mime: &str) -> Reply {
         let hash = sha256(bytes);
         self.daemon.handle(Request::RecordSighting(sighting(&hash, filename)));
+        self.upload(bytes, mime, false)
+    }
+
+    /// Uploads `bytes`, waits for the Job and returns Check Blob's answer.
+    fn upload(&mut self, bytes: &[u8], mime: &str, force_ocr: bool) -> Reply {
         self.staged += 1;
         let staging = format!("upload-{}", self.staged);
         fs::create_dir_all(&self.paths.staging_dir).unwrap();
         fs::write(self.paths.staging_dir.join(&staging), bytes).unwrap();
-        self.daemon.handle(Request::UploadBlob(UploadBlob {
-            hash,
+        let hash = sha256(bytes);
+        let reply = self.daemon.handle(Request::UploadBlob(UploadBlob {
+            hash: hash.clone(),
             mime: mime.into(),
             staging,
-        }))
+            force_ocr,
+        }));
+        assert_eq!(reply, Reply::BlobUploaded { job: JobState::Queued, error: None });
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            match self.daemon.handle(Request::CheckBlob(CheckBlob { hash: hash.clone() })) {
+                Reply::BlobChecked { job: Some(JobState::Queued | JobState::Extracting), .. } => {}
+                other => return other,
+            }
+            assert!(Instant::now() < deadline, "the Job did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn update(&self, update: SettingsUpdate) -> Reply {
@@ -96,7 +114,7 @@ fn sighting(hash: &str, filename: &str) -> RecordSighting {
     }
 }
 
-const INDEXED: Reply = Reply::BlobUploaded { job: JobState::Indexed, error: None };
+const INDEXED: Reply = Reply::BlobChecked { known: true, job: Some(JobState::Indexed), error: None };
 
 #[test]
 fn a_scanned_pdf_is_ocrd_and_its_text_is_found() {
@@ -134,7 +152,7 @@ fn a_pdf_that_already_has_enough_text_is_not_ocrd() {
 
 fn failed(reply: Reply) -> String {
     match reply {
-        Reply::BlobUploaded { job: JobState::Failed, error: Some(e) } => e,
+        Reply::BlobChecked { known: false, job: Some(JobState::Failed), error: Some(e) } => e,
         other => panic!("expected a failed Job, got {other:?}"),
     }
 }
@@ -276,4 +294,17 @@ fn a_scan_that_outlasts_the_job_timeout_is_stopped_and_other_work_continues() {
     assert_eq!(h.search("kingfisher").len(), 1);
     let leftovers = fs::read_dir(&h.paths.staging_dir).unwrap().count();
     assert_eq!(leftovers, 0, "no staged or temporary files outlive a Job");
+}
+
+#[test]
+fn re_extracting_a_pdf_with_forced_ocr_replaces_its_text_layer_with_ocr() {
+    let mut h = Harness::new();
+    assert_eq!(h.index(NATIVE_TEXT_PDF, "pcn.pdf", "application/pdf"), INDEXED);
+    assert_eq!(h.search("parking")[0].method.as_deref(), Some("pdftotext"));
+
+    assert_eq!(h.upload(NATIVE_TEXT_PDF, "application/pdf", true), INDEXED);
+    let results = h.search("parking");
+    assert_eq!(results.len(), 1, "the text is replaced, not added to");
+    assert_eq!(results[0].method.as_deref(), Some("ocrmypdf"));
+    assert_eq!(results[0].language.as_deref(), Some("eng"));
 }

@@ -1,19 +1,25 @@
-//! The DocHound daemon: owns the Index and answers the request protocol.
+//! The DocHound daemon: owns the Index, the Job queue and the request protocol.
 //!
 //! [`Daemon::handle`] is the protocol seam: one [`Request`] in, one [`Reply`]
 //! out. [`server`] puts it on a `0600` Unix socket.
+//!
+//! The Job queue lives in the Index: a Blob's `job_state` is its Job's
+//! state, so queued Jobs survive a restart. Upload Blob queues a Job and
+//! replies at once; a dispatcher starts queued Jobs, oldest first, on their
+//! own threads, up to the `concurrency` setting and never while `paused`.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
     CheckBlob, ErrorCode, JobState, RecordSighting, Reply, Request, Settings, SettingsUpdate,
-    UploadBlob,
+    UploadBlob, RECENT_ERRORS,
 };
 use sha2::{Digest, Sha256};
 
@@ -22,13 +28,21 @@ pub mod index;
 pub mod server;
 
 use extract::{ExtractOptions, Extractor, Pipeline};
-use index::Index;
+use index::{Index, QueuedJob};
 
+/// A handle on the daemon. Cheap to share: worker threads hold the same state.
 pub struct Daemon {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     index: Mutex<Index>,
     settings: Mutex<Settings>,
     staging_dir: PathBuf,
     extractor: Box<dyn Extractor>,
+    /// How many Jobs are running. Lock order: `running`, then `settings`,
+    /// then `index`.
+    running: Mutex<usize>,
 }
 
 impl Daemon {
@@ -37,99 +51,153 @@ impl Daemon {
         Self::with_extractor(paths, Box::new(Pipeline::default()))
     }
 
+    /// Opens the Index and starts any Jobs left queued, or interrupted, by
+    /// an earlier daemon.
     pub fn with_extractor(paths: &Paths, extractor: Box<dyn Extractor>) -> io::Result<Self> {
         create_private_dir(&paths.data_dir)?;
         create_private_dir(&paths.staging_dir)?;
-        let index = Index::open(&paths.data_dir.join("index.sqlite3")).map_err(io::Error::other)?;
+        let mut index =
+            Index::open(&paths.data_dir.join("index.sqlite3")).map_err(io::Error::other)?;
         let settings = match index.settings_json().map_err(io::Error::other)? {
             Some(json) => serde_json::from_str(&json).map_err(io::Error::other)?,
             None => Settings::default(),
         };
-        Ok(Daemon {
+        index.requeue_interrupted().map_err(io::Error::other)?;
+        let inner = Arc::new(Inner {
             index: Mutex::new(index),
             settings: Mutex::new(settings),
             staging_dir: paths.staging_dir.clone(),
             extractor,
-        })
+            running: Mutex::new(0),
+        });
+        inner.dispatch();
+        Ok(Daemon { inner })
     }
 
     pub fn handle(&self, request: Request) -> Reply {
+        let inner = &self.inner;
         let result = match request {
-            Request::CheckBlob(c) => self.check_blob(&c),
-            Request::RecordSighting(s) => self.record_sighting(&s),
-            Request::UploadBlob(u) => self.upload_blob(&u),
-            Request::TextSearch(q) => self
+            Request::CheckBlob(c) => inner.check_blob(&c),
+            Request::RecordSighting(s) => inner.record_sighting(&s),
+            Request::UploadBlob(u) => inner.upload_blob(&u),
+            Request::TextSearch(q) => inner
                 .index()
                 .text_search(&q.query, q.offset, q.limit.clamp(1, 100))
                 .map(|(results, has_more)| Reply::SearchResults { results, has_more })
                 .map_err(internal),
-            Request::GetSettings => Ok(Reply::Settings(self.settings().clone())),
-            Request::UpdateSettings(u) => self.update_settings(u),
+            Request::GetSettings => Ok(Reply::Settings(inner.settings().clone())),
+            Request::UpdateSettings(u) => inner.update_settings(u),
+            Request::Status => inner.status(),
         };
         result.unwrap_or_else(|e| e)
     }
 
-    fn index(&self) -> std::sync::MutexGuard<'_, Index> {
+    /// True when no Job is extracting and none is waiting to start: the
+    /// queue is empty, or paused. The daemon may then exit once no client
+    /// is connected.
+    pub fn is_idle(&self) -> bool {
+        let running = self.inner.running();
+        if *running > 0 {
+            return false;
+        }
+        if self.inner.settings().paused {
+            return true;
+        }
+        !self.inner.index().has_queued_jobs().unwrap_or(true)
+    }
+}
+
+impl Inner {
+    fn index(&self) -> MutexGuard<'_, Index> {
         self.index.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn settings(&self) -> MutexGuard<'_, Settings> {
+        self.settings.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn running(&self) -> MutexGuard<'_, usize> {
+        self.running.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn check_blob(&self, c: &CheckBlob) -> Result<Reply, Reply> {
         check_hash_format(&c.hash)?;
-        let job = self.index().blob(&c.hash).map_err(internal)?.map(|b| b.job_state);
+        let blob = self.index().blob(&c.hash).map_err(internal)?;
+        let job = blob.as_ref().map(|b| b.job_state);
         let known = matches!(job, Some(state) if state != JobState::Failed);
-        Ok(Reply::BlobChecked { known, job })
+        let error = blob.and_then(|b| b.error);
+        Ok(Reply::BlobChecked { known, job, error })
     }
 
-    fn settings(&self) -> std::sync::MutexGuard<'_, Settings> {
-        self.settings.lock().unwrap_or_else(|p| p.into_inner())
+    fn status(&self) -> Result<Reply, Reply> {
+        let paused = self.settings().paused;
+        let index = self.index();
+        Ok(Reply::Status {
+            jobs: index.job_counts().map_err(internal)?,
+            paused,
+            recent_errors: index.recent_errors(RECENT_ERRORS).map_err(internal)?,
+        })
     }
 
-    fn update_settings(&self, u: SettingsUpdate) -> Result<Reply, Reply> {
-        let mut settings = self.settings();
-        let mut next = settings.clone();
-        if let Some(languages) = u.ocr_languages {
-            check_languages(&languages)?;
-            next.ocr_languages = languages;
-        }
-        if let Some(threshold) = u.text_density_threshold {
-            next.text_density_threshold = threshold;
-        }
-        if let Some(secs) = u.job_timeout_secs {
-            if secs == 0 {
-                return Err(Reply::error(ErrorCode::BadRequest, "job_timeout_secs must be at least 1"));
+    fn update_settings(self: &Arc<Self>, u: SettingsUpdate) -> Result<Reply, Reply> {
+        let next = {
+            let mut settings = self.settings();
+            let mut next = settings.clone();
+            if let Some(languages) = u.ocr_languages {
+                check_languages(&languages)?;
+                next.ocr_languages = languages;
             }
-            next.job_timeout_secs = secs;
-        }
-        if let Some(cap) = u.ocr_page_cap {
-            if cap == 0 {
-                return Err(Reply::error(ErrorCode::BadRequest, "ocr_page_cap must be at least 1"));
+            if let Some(threshold) = u.text_density_threshold {
+                next.text_density_threshold = threshold;
             }
-            next.ocr_page_cap = cap;
-        }
-        let json = serde_json::to_string(&next).map_err(internal)?;
-        self.index().save_settings_json(&json).map_err(internal)?;
-        *settings = next.clone();
+            if let Some(secs) = u.job_timeout_secs {
+                if secs == 0 {
+                    return Err(bad_request("job_timeout_secs must be at least 1"));
+                }
+                next.job_timeout_secs = secs;
+            }
+            if let Some(cap) = u.ocr_page_cap {
+                if cap == 0 {
+                    return Err(bad_request("ocr_page_cap must be at least 1"));
+                }
+                next.ocr_page_cap = cap;
+            }
+            if let Some(n) = u.concurrency {
+                if !(1..=MAX_CONCURRENCY).contains(&n) {
+                    return Err(bad_request(format!(
+                        "concurrency must be from 1 to {MAX_CONCURRENCY}"
+                    )));
+                }
+                next.concurrency = n;
+            }
+            if let Some(paused) = u.paused {
+                next.paused = paused;
+            }
+            let json = serde_json::to_string(&next).map_err(internal)?;
+            self.index().save_settings_json(&json).map_err(internal)?;
+            *settings = next.clone();
+            next
+        };
+        // Resuming, or more concurrency, may let queued Jobs start.
+        self.dispatch();
         Ok(Reply::Settings(next))
     }
 
-    /// How the next Job should extract, from the current settings.
-    fn extract_options(&self) -> ExtractOptions {
+    /// How a Job should extract, from the current settings.
+    fn extract_options(&self, force_ocr: bool) -> ExtractOptions {
         let s = self.settings();
         ExtractOptions {
             languages: s.ocr_languages.clone(),
             density_threshold: s.text_density_threshold,
             timeout: std::time::Duration::from_secs(s.job_timeout_secs),
             page_cap: s.ocr_page_cap,
-            force_ocr: false,
+            force_ocr,
         }
     }
 
     fn record_sighting(&self, s: &RecordSighting) -> Result<Reply, Reply> {
         if s.account.key.is_empty() || s.message_id.is_empty() || s.folder.is_empty() {
-            return Err(Reply::error(
-                ErrorCode::BadRequest,
-                "account key, message_id and folder are required",
-            ));
+            return Err(bad_request("account key, message_id and folder are required"));
         }
         if let Some(hash) = &s.hash {
             check_hash_format(hash)?;
@@ -138,11 +206,9 @@ impl Daemon {
         Ok(Reply::SightingRecorded { created })
     }
 
-    /// Checks the staged bytes against the hash, then runs the Job.
-    ///
-    /// The Job runs inline for now; the Job queue and worker pool (ticket #5)
-    /// will queue it here and reply `queued`.
-    fn upload_blob(&self, u: &UploadBlob) -> Result<Reply, Reply> {
+    /// Checks the staged bytes against the hash and queues a Job, keeping
+    /// the staging file for it. Bytes no Job needs are deleted at once.
+    fn upload_blob(self: &Arc<Self>, u: &UploadBlob) -> Result<Reply, Reply> {
         check_hash_format(&u.hash)?;
         let staged = StagedFile::new(&self.staging_dir, &u.staging)?;
         let (actual, size) = sha256_file(&staged.0).map_err(|e| {
@@ -157,31 +223,94 @@ impl Daemon {
 
         {
             let mut index = self.index();
-            match index.blob(&u.hash).map_err(internal)? {
-                Some(b) if b.job_state != JobState::Failed => {
-                    return Ok(Reply::BlobUploaded { job: b.job_state, error: b.error });
+            let state = index.blob(&u.hash).map_err(internal)?.map(|b| b.job_state);
+            match state {
+                None | Some(JobState::Failed) => {}
+                Some(JobState::Indexed) if u.force_ocr => {}
+                Some(JobState::Queued) => {
+                    if u.force_ocr {
+                        index.force_queued_job(&u.hash).map_err(internal)?;
+                    }
+                    return Ok(queued());
                 }
-                Some(_) => {}
-                None => index.insert_blob(&u.hash, &u.mime, size).map_err(internal)?,
+                Some(JobState::Extracting) if u.force_ocr => {
+                    return Err(Reply::error(
+                        ErrorCode::Busy,
+                        "the Blob is being extracted; re-extract it once that Job has ended",
+                    ));
+                }
+                Some(state) => return Ok(Reply::BlobUploaded { job: state, error: None }),
             }
-            index.set_job_state(&u.hash, JobState::Extracting).map_err(internal)?;
+            index
+                .queue_job(&u.hash, &u.mime, size, &u.staging, u.force_ocr, now_ms())
+                .map_err(internal)?;
         }
+        staged.keep();
+        self.dispatch();
+        Ok(queued())
+    }
 
-        let outcome = self.extractor.extract(&staged.0, &u.mime, &self.extract_options());
-        let mut index = self.index();
-        match outcome {
-            Ok(x) => {
-                index
-                    .store_text(&u.hash, &x.method, x.language.as_deref(), &x.text, now_ms())
-                    .map_err(internal)?;
-                Ok(Reply::BlobUploaded { job: JobState::Indexed, error: None })
+    /// Starts queued Jobs, oldest first, while the settings allow more.
+    fn dispatch(self: &Arc<Self>) {
+        let mut running = self.running();
+        loop {
+            let (paused, limit) = {
+                let s = self.settings();
+                (s.paused, s.concurrency as usize)
+            };
+            if paused || *running >= limit {
+                return;
             }
-            Err(e) => {
-                index.fail_job(&u.hash, &e).map_err(internal)?;
-                Ok(Reply::BlobUploaded { job: JobState::Failed, error: Some(e) })
-            }
+            let job = match self.index().start_next_job() {
+                Ok(Some(job)) => job,
+                Ok(None) => return,
+                Err(e) => {
+                    eprintln!("dochound-daemon: cannot start a Job: {e}");
+                    return;
+                }
+            };
+            *running += 1;
+            let inner = Arc::clone(self);
+            thread::spawn(move || inner.run_job(job));
         }
     }
+
+    /// Runs one Job to its end, deleting its staging file before recording
+    /// the outcome, then starts the next.
+    fn run_job(self: Arc<Self>, job: QueuedJob) {
+        let outcome = match job.staging.as_deref().map(|name| StagedFile::new(&self.staging_dir, name)) {
+            Some(Ok(staged)) if staged.0.exists() => {
+                let opts = self.extract_options(job.force_ocr);
+                let outcome = self.extractor.extract(&staged.0, &job.mime, &opts);
+                drop(staged);
+                outcome
+            }
+            _ => Err("the Attachment's bytes were lost before its Job ran; retry it".to_string()),
+        };
+        let stored = {
+            let mut index = self.index();
+            match outcome {
+                Ok(x) => index.store_text(&job.hash, &x.method, x.language.as_deref(), &x.text, now_ms()),
+                Err(e) => index.fail_job(&job.hash, &e, now_ms()),
+            }
+        };
+        if let Err(e) = stored {
+            eprintln!("dochound-daemon: cannot record the Job for {}: {e}", job.hash);
+        }
+        *self.running() -= 1;
+        self.dispatch();
+    }
+}
+
+/// The most Jobs that may run at once.
+pub const MAX_CONCURRENCY: u32 = 16;
+
+fn queued() -> Reply {
+    Reply::BlobUploaded { job: JobState::Queued, error: None }
+}
+
+fn bad_request(message: impl Into<String>) -> Reply {
+    Reply::error(ErrorCode::BadRequest, message)
 }
 
 /// A staging file, deleted when dropped so no plaintext copy outlives the Job.
@@ -202,11 +331,18 @@ impl StagedFile {
         }
         Ok(StagedFile(staging_dir.join(name)))
     }
+
+    /// Keeps the file for a queued Job, which deletes it when it ends.
+    fn keep(mut self) {
+        self.0 = PathBuf::new();
+    }
 }
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
     }
 }
 

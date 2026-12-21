@@ -43,6 +43,9 @@ pub enum Request {
     GetSettings,
     /// Settings: changes the fields given and replies with the result.
     UpdateSettings(SettingsUpdate),
+    /// Status: Job counts by state, whether the queue is paused, and the
+    /// most recent failed Jobs with their errors.
+    Status,
 }
 
 /// The daemon's settings, stored in the Index.
@@ -62,6 +65,11 @@ pub struct Settings {
     pub job_timeout_secs: u64,
     /// PDFs with more pages than this are not OCR'd; their Job fails.
     pub ocr_page_cap: u32,
+    /// How many Jobs run at once. ocrmypdf runs with `--jobs 1`, so this is
+    /// what limits the CPU indexing takes.
+    pub concurrency: u32,
+    /// When true no new Job starts; Jobs already extracting finish.
+    pub paused: bool,
 }
 
 impl Default for Settings {
@@ -71,6 +79,8 @@ impl Default for Settings {
             text_density_threshold: 50,
             job_timeout_secs: 600,
             ocr_page_cap: 200,
+            concurrency: 2,
+            paused: false,
         }
     }
 }
@@ -83,6 +93,8 @@ pub struct SettingsUpdate {
     pub text_density_threshold: Option<u32>,
     pub job_timeout_secs: Option<u64>,
     pub ocr_page_cap: Option<u32>,
+    pub concurrency: Option<u32>,
+    pub paused: Option<bool>,
 }
 
 /// An Account as the add-on identifies it.
@@ -131,8 +143,18 @@ pub struct RecordSighting {
 }
 
 /// Upload Blob as the daemon receives it: the shim has already written the
-/// chunks to a staging file. Once received, the daemon checks the hash, runs
-/// the Job and deletes the staging file.
+/// chunks to a staging file. The daemon checks the hash and queues a Job,
+/// replying `queued`. The staging file is kept while the Job is queued or
+/// extracting and deleted as soon as it ends, indexed or failed; bytes the
+/// daemon does not need (the Blob is already queued, extracting or indexed)
+/// are deleted at once.
+///
+/// This is also how a Job is retried or a Blob re-extracted (the spec's
+/// "Retry Job / Re-extract Blob"): the daemon keeps no bytes after a Job, so
+/// the add-on fetches the Attachment again through one of the Blob's
+/// Sightings and uploads it. Uploading a failed Blob retries its Job;
+/// uploading with `force_ocr` re-extracts a Blob in any state but
+/// `extracting`, and replaces its text once the new Job succeeds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UploadBlob {
     pub hash: String,
@@ -140,6 +162,10 @@ pub struct UploadBlob {
     pub mime: String,
     /// File name (no directories) inside the staging directory.
     pub staging: String,
+    /// Run the Job with forced OCR (`ocrmypdf --force-ocr`), ignoring any
+    /// text the PDF has.
+    #[serde(default)]
+    pub force_ocr: bool,
 }
 
 /// One chunk of Upload Blob as the add-on sends it to the shim.
@@ -154,6 +180,9 @@ pub struct UploadChunk {
     pub data: String,
     /// True on the last chunk; the upload is then complete.
     pub done: bool,
+    /// Passed on to [`UploadBlob::force_ocr`]; read from the last chunk.
+    #[serde(default)]
+    pub force_ocr: bool,
 }
 
 /// Text Search over extracted text and filenames.
@@ -182,6 +211,9 @@ pub enum Reply {
         known: bool,
         /// The Blob's Job state, or `None` when the daemon has never had its bytes.
         job: Option<JobState>,
+        /// The error of a failed Job.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     SightingRecorded {
         /// False when the Sighting already existed (it may have gained a Location).
@@ -199,6 +231,14 @@ pub enum Reply {
         has_more: bool,
     },
     Settings(Settings),
+    Status {
+        jobs: JobCounts,
+        /// The `paused` setting.
+        paused: bool,
+        /// The most recently failed Jobs, newest first (at most
+        /// [`RECENT_ERRORS`]).
+        recent_errors: Vec<JobError>,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -221,6 +261,34 @@ pub enum ErrorCode {
     HashMismatch,
     Internal,
     Unavailable,
+    /// The Blob's Job is extracting; try again once it has finished.
+    Busy,
+}
+
+/// How many failed Jobs Status lists.
+pub const RECENT_ERRORS: usize = 20;
+
+/// Job counts by state, one Job per Blob.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCounts {
+    pub queued: u32,
+    pub extracting: u32,
+    pub indexed: u32,
+    pub failed: u32,
+}
+
+/// A failed Job as Status reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobError {
+    pub hash: String,
+    pub error: String,
+    /// When the Job failed, in milliseconds since the Unix epoch.
+    pub failed_at: i64,
+    /// The filename of the newest Sighting, or empty if the Blob has none.
+    pub filename: String,
+    /// The newest Sighting that still has a Location: where the add-on can
+    /// fetch the Attachment again to retry the Job. `None` if there is none.
+    pub sighting: Option<SightingSummary>,
 }
 
 /// The state of a Blob's Job.
@@ -261,6 +329,10 @@ pub struct SightingSummary {
     pub account: Account,
     pub message_id: String,
     pub synthetic: bool,
+    /// The Attachment's MIME part name, such as `1.2`: with the Account and
+    /// Message-ID, it is how the add-on fetches the bytes again.
+    #[serde(default)]
+    pub part_name: String,
     pub subject: String,
     pub author: String,
     pub date: i64,

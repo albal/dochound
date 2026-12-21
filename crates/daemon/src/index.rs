@@ -3,13 +3,14 @@
 use std::path::Path;
 
 use dochound_protocol::{
-    Account, JobState, RecordSighting, SearchResult, SightingSummary, MATCH_END, MATCH_START,
+    Account, JobCounts, JobError, JobState, RecordSighting, SearchResult, SightingSummary,
+    MATCH_END, MATCH_START,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub type Result<T> = rusqlite::Result<T>;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE accounts (
@@ -27,8 +28,13 @@ CREATE TABLE blobs (
     language   TEXT,
     job_state  TEXT NOT NULL,           -- queued | extracting | indexed | failed
     error      TEXT,
-    indexed_at INTEGER
+    indexed_at INTEGER,
+    staging    TEXT,                    -- staging file of a queued or extracting Job
+    force_ocr  INTEGER NOT NULL DEFAULT 0,
+    queued_at  INTEGER,
+    failed_at  INTEGER
 );
+CREATE INDEX blobs_job_state ON blobs(job_state);
 
 -- rowid = blobs.id. Holds its own copy of the text so snippet() works.
 CREATE VIRTUAL TABLE blob_text USING fts5(
@@ -67,8 +73,27 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 ";
 
+/// Version 1 ran Jobs inline, so it had no queue columns.
+const MIGRATE_1_TO_2: &str = "
+ALTER TABLE blobs ADD COLUMN staging TEXT;
+ALTER TABLE blobs ADD COLUMN force_ocr INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE blobs ADD COLUMN queued_at INTEGER;
+ALTER TABLE blobs ADD COLUMN failed_at INTEGER;
+CREATE INDEX blobs_job_state ON blobs(job_state);
+";
+
 pub struct Index {
     conn: Connection,
+}
+
+/// A Job taken from the queue to run.
+#[derive(Debug, Clone)]
+pub struct QueuedJob {
+    pub hash: String,
+    pub mime: String,
+    /// Staging file name, or `None` if the bytes never made it to disk.
+    pub staging: Option<String>,
+    pub force_ocr: bool,
 }
 
 /// A Blob row as the daemon needs it.
@@ -91,6 +116,10 @@ impl Index {
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version == 0 {
             conn.execute_batch(SCHEMA)?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        if version == 1 {
+            conn.execute_batch(MIGRATE_1_TO_2)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         conn.execute_batch(SETTINGS_SCHEMA)?;
@@ -186,21 +215,114 @@ impl Index {
             .optional()
     }
 
-    /// Adds a Blob whose Job is queued.
-    pub fn insert_blob(&mut self, hash: &str, mime: &str, size: u64) -> Result<()> {
+    /// Queues a Job for the Blob, adding the Blob if it is new. A Blob that
+    /// already exists (failed, or indexed and being re-extracted) keeps its
+    /// text until the new Job ends.
+    pub fn queue_job(
+        &mut self,
+        hash: &str,
+        mime: &str,
+        size: u64,
+        staging: &str,
+        force_ocr: bool,
+        now_ms: i64,
+    ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO blobs (hash, mime, size, job_state) VALUES (?1, ?2, ?3, 'queued')",
-            params![hash, mime, size as i64],
+            "INSERT INTO blobs (hash, mime, size, job_state, staging, force_ocr, queued_at)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)
+             ON CONFLICT (hash) DO UPDATE SET job_state = 'queued', error = NULL,
+                 mime = excluded.mime, size = excluded.size, staging = excluded.staging,
+                 force_ocr = excluded.force_ocr, queued_at = excluded.queued_at",
+            params![hash, mime, size as i64, staging, force_ocr, now_ms],
         )?;
         Ok(())
     }
 
-    pub fn set_job_state(&mut self, hash: &str, state: JobState) -> Result<()> {
+    /// Makes a queued Job run with forced OCR.
+    pub fn force_queued_job(&mut self, hash: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE blobs SET job_state = ?2 WHERE hash = ?1",
-            params![hash, state_name(state)],
+            "UPDATE blobs SET force_ocr = 1 WHERE hash = ?1 AND job_state = 'queued'",
+            [hash],
         )?;
         Ok(())
+    }
+
+    /// Takes the oldest queued Job and marks it extracting.
+    pub fn start_next_job(&mut self) -> Result<Option<QueuedJob>> {
+        let tx = self.conn.transaction()?;
+        let job = tx
+            .query_row(
+                "SELECT hash, coalesce(mime, ''), staging, force_ocr FROM blobs
+                 WHERE job_state = 'queued' ORDER BY queued_at, id LIMIT 1",
+                [],
+                |r| {
+                    Ok(QueuedJob {
+                        hash: r.get(0)?,
+                        mime: r.get(1)?,
+                        staging: r.get(2)?,
+                        force_ocr: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(job) = &job {
+            tx.execute("UPDATE blobs SET job_state = 'extracting' WHERE hash = ?1", [&job.hash])?;
+        }
+        tx.commit()?;
+        Ok(job)
+    }
+
+    /// Puts Jobs left extracting by a daemon that stopped back in the queue.
+    pub fn requeue_interrupted(&mut self) -> Result<()> {
+        self.conn
+            .execute("UPDATE blobs SET job_state = 'queued' WHERE job_state = 'extracting'", [])?;
+        Ok(())
+    }
+
+    /// Whether any Job is queued.
+    pub fn has_queued_jobs(&self) -> Result<bool> {
+        self.conn
+            .query_row("SELECT EXISTS (SELECT 1 FROM blobs WHERE job_state = 'queued')", [], |r| {
+                r.get(0)
+            })
+    }
+
+    pub fn job_counts(&self) -> Result<JobCounts> {
+        let mut counts = JobCounts::default();
+        let mut stmt = self.conn.prepare("SELECT job_state, count(*) FROM blobs GROUP BY job_state")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
+        for row in rows {
+            let (state, n) = row?;
+            match parse_state(&state) {
+                JobState::Queued => counts.queued = n,
+                JobState::Extracting => counts.extracting = n,
+                JobState::Indexed => counts.indexed = n,
+                JobState::Failed => counts.failed = n,
+            }
+        }
+        Ok(counts)
+    }
+
+    /// The most recently failed Jobs, newest first, each with the newest
+    /// Sighting that still has a Location.
+    pub fn recent_errors(&self, limit: usize) -> Result<Vec<JobError>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT hash, coalesce(error, ''), coalesce(failed_at, 0) FROM blobs
+             WHERE job_state = 'failed' ORDER BY failed_at DESC, id DESC LIMIT ?1",
+        )?;
+        let failed: Vec<(String, String, i64)> = stmt
+            .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_>>()?;
+        let mut errors = Vec::new();
+        for (hash, error, failed_at) in failed {
+            let newest = self.newest_sighting(&hash)?;
+            let (filename, sighting) = match newest {
+                Some((_, filename, sighting)) => (filename, Some(sighting)),
+                None => (String::new(), None),
+            };
+            errors.push(JobError { hash, error, failed_at, filename, sighting });
+        }
+        Ok(errors)
     }
 
     /// Stores extracted text and marks the Job indexed.
@@ -215,7 +337,7 @@ impl Index {
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE blobs SET job_state = 'indexed', error = NULL, method = ?2, language = ?3,
-                 indexed_at = ?4
+                 indexed_at = ?4, staging = NULL, force_ocr = 0
              WHERE hash = ?1",
             params![hash, method, language, now_ms],
         )?;
@@ -229,12 +351,18 @@ impl Index {
         tx.commit()
     }
 
-    pub fn fail_job(&mut self, hash: &str, error: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE blobs SET job_state = 'failed', error = ?2 WHERE hash = ?1",
-            params![hash, error],
+    /// Marks the Job failed with its error. A failed Blob has no text, so a
+    /// failed re-extraction drops the text an earlier Job stored.
+    pub fn fail_job(&mut self, hash: &str, error: &str, now_ms: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE blobs SET job_state = 'failed', error = ?2, failed_at = ?3, staging = NULL,
+                 force_ocr = 0, method = NULL, language = NULL, indexed_at = NULL
+             WHERE hash = ?1",
+            params![hash, error, now_ms],
         )?;
-        Ok(())
+        tx.execute("DELETE FROM blob_text WHERE rowid = (SELECT id FROM blobs WHERE hash = ?1)", [hash])?;
+        tx.commit()
     }
 
     /// Text Search: one result per Blob, best match first. Returns the page
@@ -285,18 +413,20 @@ impl Index {
         rows.collect()
     }
 
-    fn result_for(&self, hit: Hit) -> Result<Option<SearchResult>> {
+    /// The newest Sighting of a Blob that still has a Location, with its id
+    /// and filename.
+    fn newest_sighting(&self, hash: &str) -> Result<Option<(i64, String, SightingSummary)>> {
         let newest = self
             .conn
             .query_row(
                 "SELECT s.id, s.account_key, a.id_hint, s.message_id, s.synthetic, s.filename,
-                        s.subject, s.author, s.date
+                        s.subject, s.author, s.date, s.part_name
                  FROM sightings s JOIN accounts a ON a.key = s.account_key
                  WHERE s.hash = ?1
                    AND EXISTS (SELECT 1 FROM locations l WHERE l.sighting_id = s.id)
                  ORDER BY s.date DESC, s.id DESC
                  LIMIT 1",
-                [&hit.hash],
+                [hash],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -308,6 +438,7 @@ impl Index {
                             },
                             message_id: r.get(3)?,
                             synthetic: r.get(4)?,
+                            part_name: r.get(9)?,
                             subject: r.get(6)?,
                             author: r.get(7)?,
                             date: r.get(8)?,
@@ -326,6 +457,13 @@ impl Index {
         sighting.folders = stmt
             .query_map([sighting_id], |r| r.get(0))?
             .collect::<Result<_>>()?;
+        Ok(Some((sighting_id, filename, sighting)))
+    }
+
+    fn result_for(&self, hit: Hit) -> Result<Option<SearchResult>> {
+        let Some((_, filename, sighting)) = self.newest_sighting(&hit.hash)? else {
+            return Ok(None);
+        };
         let total: u32 = self.conn.query_row(
             "SELECT count(*) FROM sightings s
              WHERE s.hash = ?1 AND EXISTS (SELECT 1 FROM locations l WHERE l.sighting_id = s.id)",
@@ -365,15 +503,6 @@ fn refresh_filenames(conn: &Connection, hash: &str) -> Result<()> {
 
 fn as_phrase(query: &str) -> String {
     format!("\"{}\"", query.replace('"', "\"\""))
-}
-
-fn state_name(state: JobState) -> &'static str {
-    match state {
-        JobState::Queued => "queued",
-        JobState::Extracting => "extracting",
-        JobState::Indexed => "indexed",
-        JobState::Failed => "failed",
-    }
 }
 
 fn parse_state(s: &str) -> JobState {
