@@ -147,7 +147,7 @@ impl Harness {
 
     fn status(&self) -> (JobCounts, bool, Vec<dochound_protocol::JobError>) {
         match self.request(Request::Status) {
-            Reply::Status { jobs, paused, recent_errors } => (jobs, paused, recent_errors),
+            Reply::Status { jobs, paused, recent_errors, .. } => (jobs, paused, recent_errors),
             other => panic!("expected status, got {other:?}"),
         }
     }
@@ -196,6 +196,7 @@ fn sighting(text: &str) -> RecordSighting {
         synthetic: false,
         part_name: "1.2".into(),
         hash: Some(sha256(text)),
+        skip_reason: None,
         filename: format!("{}.pdf", text.split_whitespace().next().unwrap_or("doc")),
         subject: "Scans".into(),
         author: "Al <al@example.com>".into(),

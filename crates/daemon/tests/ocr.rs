@@ -105,6 +105,7 @@ fn sighting(hash: &str, filename: &str) -> RecordSighting {
         synthetic: false,
         part_name: "1.2".into(),
         hash: Some(hash.into()),
+        skip_reason: None,
         filename: filename.into(),
         subject: "Scans".into(),
         author: "Al <al@example.com>".into(),
@@ -207,7 +208,7 @@ fn a_pdf_with_enough_text_needs_no_ocr_tools() {
 fn settings_start_at_defaults_and_updates_last_across_restarts() {
     let h = Harness::new();
     let defaults = match h.daemon.handle(Request::GetSettings) {
-        Reply::Settings(s) => s,
+        Reply::Settings(s) => *s,
         other => panic!("expected settings, got {other:?}"),
     };
     assert_eq!(defaults.ocr_languages, vec!["eng"]);
@@ -222,10 +223,10 @@ fn settings_start_at_defaults_and_updates_last_across_restarts() {
         ocr_page_cap: 50,
         ..defaults
     };
-    assert_eq!(updated, Reply::Settings(expected.clone()));
+    assert_eq!(updated, Reply::Settings(Box::new(expected.clone())));
 
     let restarted = Daemon::open(&h.paths).unwrap();
-    assert_eq!(restarted.handle(Request::GetSettings), Reply::Settings(expected));
+    assert_eq!(restarted.handle(Request::GetSettings), Reply::Settings(Box::new(expected)));
 }
 
 #[test]

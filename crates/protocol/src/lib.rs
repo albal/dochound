@@ -8,6 +8,8 @@
 //! `{"id": <n>, "result": "<kind>", ...fields}`. A failure is a reply with
 //! `"result": "error"`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub mod framing;
@@ -45,16 +47,17 @@ pub enum Request {
     GetSettings,
     /// Settings: changes the fields given and replies with the result.
     UpdateSettings(SettingsUpdate),
-    /// Status: Job counts by state, whether the queue is paused, and the
-    /// most recent failed Jobs with their errors.
+    /// Status: Job counts by state, whether the queue is paused, the most
+    /// recent failed Jobs with their errors, and Skipped Sighting counts by
+    /// reason.
     Status,
 }
 
 /// The daemon's settings, stored in the Index.
 ///
-/// Later tickets add their own fields here (concurrency, size limit, file
-/// types, Immich endpoint); give each a serde default so stored settings
-/// from older versions still load.
+/// Later tickets add their own fields here (such as the Immich endpoint);
+/// give each a serde default so stored settings from older versions still
+/// load.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -72,6 +75,39 @@ pub struct Settings {
     pub concurrency: u32,
     /// When true no new Job starts; Jobs already extracting finish.
     pub paused: bool,
+    /// Attachments larger than this many bytes are Skipped Sightings
+    /// ([`SkipReason::TooLarge`]); the add-on never reads their bytes.
+    pub max_attachment_size: u64,
+    /// Filename extensions (lowercase, no dot) of the types to index. Empty
+    /// means every type DocHound can extract; types it cannot extract are
+    /// never indexed whatever this says.
+    pub file_types_allowed: Vec<String>,
+    /// Filename extensions never to index, even if allowed. An Attachment
+    /// not allowed or denied is a Skipped Sighting
+    /// ([`SkipReason::ExcludedFileType`]).
+    pub file_types_denied: Vec<String>,
+    /// Per-Account opt-ins, by Account key. An Account not listed has every
+    /// opt-in off.
+    pub accounts: BTreeMap<String, AccountSettings>,
+}
+
+/// One Account's opt-ins, all off by default.
+///
+/// Later per-Account opt-ins (such as indexing new mail) are added here,
+/// each with a serde default so stored settings still load.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountSettings {
+    /// Index Attachments of S/MIME and PGP encrypted messages. Off, they are
+    /// Skipped Sightings ([`SkipReason::Encrypted`]) and never decrypted.
+    pub encrypted_mail: bool,
+}
+
+/// The opt-ins of one Account to change; fields left out keep their value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountSettingsUpdate {
+    pub encrypted_mail: Option<bool>,
 }
 
 impl Default for Settings {
@@ -83,9 +119,16 @@ impl Default for Settings {
             ocr_page_cap: 200,
             concurrency: 2,
             paused: false,
+            max_attachment_size: DEFAULT_MAX_ATTACHMENT_SIZE,
+            file_types_allowed: Vec::new(),
+            file_types_denied: Vec::new(),
+            accounts: BTreeMap::new(),
         }
     }
 }
+
+/// The default [`Settings::max_attachment_size`]: 50 MiB.
+pub const DEFAULT_MAX_ATTACHMENT_SIZE: u64 = 50 * 1024 * 1024;
 
 /// The settings to change; fields left out keep their value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +140,33 @@ pub struct SettingsUpdate {
     pub ocr_page_cap: Option<u32>,
     pub concurrency: Option<u32>,
     pub paused: Option<bool>,
+    pub max_attachment_size: Option<u64>,
+    pub file_types_allowed: Option<Vec<String>>,
+    pub file_types_denied: Option<Vec<String>>,
+    /// Changes to the opt-ins of the Accounts named; Accounts left out keep
+    /// theirs.
+    pub accounts: Option<BTreeMap<String, AccountSettingsUpdate>>,
+}
+
+/// Why a Sighting's bytes were deliberately not sent for extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// From an S/MIME or PGP encrypted message, in an Account not opted in.
+    Encrypted,
+    /// Larger than [`Settings::max_attachment_size`].
+    TooLarge,
+    /// A file type not allowed, or denied, by the settings.
+    ExcludedFileType,
+}
+
+/// Skipped Sightings by reason, as Status reports them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkippedCounts {
+    pub encrypted: u32,
+    pub too_large: u32,
+    pub excluded_file_type: u32,
 }
 
 /// An Account as the add-on identifies it.
@@ -120,7 +190,12 @@ pub struct CheckBlob {
 }
 
 /// Record Sighting: one Attachment seen in one message of one Account.
-/// A Sighting that already exists gains the Location.
+/// A Sighting that already exists gains the Location, and takes the hash or
+/// skip reason given: recording a Skipped Sighting again with a hash (after
+/// an opt-in, say) makes it an ordinary Sighting, and the other way round.
+///
+/// Exactly one of `hash` and `skip_reason` is given: a Skipped Sighting has
+/// no hash, because its bytes were never read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordSighting {
     pub account: Account,
@@ -132,6 +207,9 @@ pub struct RecordSighting {
     /// Sighting whose bytes were never hashed.
     #[serde(default)]
     pub hash: Option<String>,
+    /// Set for a Skipped Sighting: why its bytes were not sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<SkipReason>,
     pub filename: String,
     #[serde(default)]
     pub subject: String,
@@ -322,7 +400,8 @@ pub enum Reply {
         #[serde(default)]
         next_offset: Option<u32>,
     },
-    Settings(Settings),
+    // Boxed: Settings is much bigger than the other replies.
+    Settings(Box<Settings>),
     Status {
         jobs: JobCounts,
         /// The `paused` setting.
@@ -330,6 +409,10 @@ pub enum Reply {
         /// The most recently failed Jobs, newest first (at most
         /// [`RECENT_ERRORS`]).
         recent_errors: Vec<JobError>,
+        /// Skipped Sightings by reason, separate from the Job counts:
+        /// skipping is never a Job state.
+        #[serde(default)]
+        skipped: SkippedCounts,
     },
     Error {
         code: ErrorCode,
@@ -443,6 +526,25 @@ pub struct SightingSummary {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_stored_before_skips_existed_load_with_defaults() {
+        let old = r#"{"ocr_languages":["deu"],"concurrency":4,"paused":true}"#;
+        let s: super::Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.ocr_languages, vec!["deu"]);
+        assert_eq!(s.max_attachment_size, super::DEFAULT_MAX_ATTACHMENT_SIZE);
+        assert!(s.file_types_allowed.is_empty() && s.file_types_denied.is_empty());
+        assert!(s.accounts.is_empty());
+    }
+
+    #[test]
+    fn a_status_reply_without_skip_counts_reads_as_none_skipped() {
+        let json = r#"{"result":"status","jobs":{"queued":0,"extracting":0,"indexed":1,"failed":0},"paused":false,"recent_errors":[]}"#;
+        match serde_json::from_str::<super::Reply>(json).unwrap() {
+            super::Reply::Status { skipped, .. } => assert_eq!(skipped, super::SkippedCounts::default()),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn addon_manifest_uses_the_same_addon_id() {
         let manifest = include_str!("../../../addon/manifest.json");

@@ -114,6 +114,7 @@ fn sighting(hash: &str, message_id: &str) -> RecordSighting {
         synthetic: false,
         part_name: "1.2".into(),
         hash: Some(hash.into()),
+        skip_reason: None,
         filename: "statement.pdf".into(),
         subject: format!("Message {message_id}"),
         author: "Bank <statements@bank.example>".into(),
