@@ -189,7 +189,7 @@ pub struct EmbedJob {
 
 /// A Blob row as the daemon needs it.
 #[derive(Debug, Clone)]
-pub struct BlobRecord {
+pub struct BlobRow {
     pub id: i64,
     pub job_state: JobState,
     pub error: Option<String>,
@@ -263,7 +263,7 @@ impl Index {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let skip_reason = s.skip_reason.map(skip_reason_str);
+        let skip_reason = s.skip_reason.map(to_sql_text);
         let mut removed = Removed::default();
         let sighting_id = match &existing {
             Some((id, old_hash)) => {
@@ -518,7 +518,7 @@ impl Index {
                     synthetic: r.get(1)?,
                     part_name: r.get(2)?,
                     filename: shorten(r.get(3)?),
-                    skip_reason: parse_skip_reason(&r.get::<_, String>(4)?),
+                    skip_reason: from_sql_text(r, 4)?,
                 }));
             }
         }
@@ -532,15 +532,15 @@ impl Index {
         })
     }
 
-    pub fn blob(&self, hash: &str) -> Result<Option<BlobRecord>> {
+    pub fn blob(&self, hash: &str) -> Result<Option<BlobRow>> {
         self.conn
             .query_row(
                 "SELECT id, job_state, error FROM blobs WHERE hash = ?1",
                 [hash],
                 |r| {
-                    Ok(BlobRecord {
+                    Ok(BlobRow {
                         id: r.get(0)?,
-                        job_state: parse_state(&r.get::<_, String>(1)?),
+                        job_state: from_sql_text(r, 1)?,
                         error: r.get(2)?,
                     })
                 },
@@ -755,10 +755,10 @@ impl Index {
     pub fn job_counts(&self) -> Result<JobCounts> {
         let mut counts = JobCounts::default();
         let mut stmt = self.conn.prepare("SELECT job_state, count(*) FROM blobs GROUP BY job_state")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
+        let rows = stmt.query_map([], |r| Ok((from_sql_text(r, 0)?, r.get::<_, u32>(1)?)))?;
         for row in rows {
             let (state, n) = row?;
-            match parse_state(&state) {
+            match state {
                 JobState::Queued => counts.queued = n,
                 JobState::Extracting => counts.extracting = n,
                 JobState::Indexed => counts.indexed = n,
@@ -775,13 +775,13 @@ impl Index {
             "SELECT skip_reason, count(*) FROM sightings
              WHERE skip_reason IS NOT NULL GROUP BY skip_reason",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
+        let rows = stmt.query_map([], |r| Ok((from_sql_text(r, 0)?, r.get::<_, u32>(1)?)))?;
         for row in rows {
             let (reason, n) = row?;
-            match reason.as_str() {
-                "encrypted" => counts.encrypted = n,
-                "too_large" => counts.too_large = n,
-                _ => counts.excluded_file_type = n,
+            match reason {
+                SkipReason::Encrypted => counts.encrypted = n,
+                SkipReason::TooLarge => counts.too_large = n,
+                SkipReason::ExcludedFileType => counts.excluded_file_type = n,
             }
         }
         Ok(counts)
@@ -1306,29 +1306,22 @@ fn as_phrase(query: &str) -> String {
     format!("\"{}\"", query.replace('"', "\"\""))
 }
 
-fn skip_reason_str(reason: SkipReason) -> &'static str {
-    match reason {
-        SkipReason::Encrypted => "encrypted",
-        SkipReason::TooLarge => "too_large",
-        SkipReason::ExcludedFileType => "excluded_file_type",
+/// A protocol enum, such as a [`JobState`] or [`SkipReason`], as the Index
+/// stores it: its name in the protocol, such as `too_large`.
+fn to_sql_text<T: serde::Serialize>(value: T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => s,
+        other => unreachable!("a protocol enum is stored by name, not {other:?}"),
     }
 }
 
-fn parse_skip_reason(s: &str) -> SkipReason {
-    match s {
-        "encrypted" => SkipReason::Encrypted,
-        "too_large" => SkipReason::TooLarge,
-        _ => SkipReason::ExcludedFileType,
-    }
-}
-
-fn parse_state(s: &str) -> JobState {
-    match s {
-        "queued" => JobState::Queued,
-        "extracting" => JobState::Extracting,
-        "indexed" => JobState::Indexed,
-        _ => JobState::Failed,
-    }
+/// Reads a protocol enum stored by [`to_sql_text`]. A name this daemon does
+/// not know is an error, never a guess.
+fn from_sql_text<T: serde::de::DeserializeOwned>(row: &rusqlite::Row<'_>, column: usize) -> Result<T> {
+    let text: String = row.get(column)?;
+    serde_json::from_value(serde_json::Value::String(text)).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e))
+    })
 }
 
 fn encode_vector(v: &[f32]) -> Vec<u8> {

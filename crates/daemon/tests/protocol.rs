@@ -614,3 +614,29 @@ fn remove_location_only_touches_the_named_account() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].sighting.account.key, "al@work.example/imap");
 }
+
+#[test]
+fn a_job_state_or_skip_reason_the_daemon_does_not_know_is_an_error_not_a_guess() {
+    let mut h = Harness::new();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    h.record(sighting(&hash, "pcn.pdf"));
+    h.upload(NATIVE_TEXT_PDF);
+    h.record(RecordSighting {
+        part_name: "1.3".into(),
+        hash: None,
+        skip_reason: Some(dochound_protocol::SkipReason::TooLarge),
+        ..sighting(&hash, "huge.pdf")
+    });
+    // As an Index written by a newer daemon, or damaged, might hold.
+    let db = rusqlite::Connection::open(h.paths.data_dir.join("index.sqlite3")).unwrap();
+    db.execute("UPDATE blobs SET job_state = 'archived'", []).unwrap();
+
+    for reply in [h.check(&hash), h.daemon.handle(Request::Status)] {
+        assert!(matches!(reply, Reply::Error { code: ErrorCode::Internal, .. }), "{reply:?}");
+    }
+
+    db.execute("UPDATE blobs SET job_state = 'indexed'", []).unwrap();
+    db.execute("UPDATE sightings SET skip_reason = 'too_old' WHERE skip_reason IS NOT NULL", []).unwrap();
+    let reply = h.daemon.handle(Request::Status);
+    assert!(matches!(reply, Reply::Error { code: ErrorCode::Internal, .. }), "{reply:?}");
+}
