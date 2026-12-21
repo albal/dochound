@@ -5,6 +5,13 @@ name: Release packages
 on:
   release:
     types: [published]
+  # Build only, to check changes to the packaging before a release needs it.
+  pull_request:
+    paths:
+      - packaging/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/release.yml
   workflow_dispatch:
     inputs:
       tag:
