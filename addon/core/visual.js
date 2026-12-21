@@ -13,18 +13,33 @@ export function searchMessage(mode, query, filters, offset, limit) {
 }
 
 /**
+ * "rebuilding N/M" while image embeddings are being rebuilt for the
+ * current model (Status's `visual.rebuild`), or empty when they are not.
+ */
+export function rebuildLabel(visual) {
+  const r = visual?.rebuild;
+  return r ? `rebuilding ${r.done}/${r.total}` : "";
+}
+
+/**
  * What to say about Visual Search, from Status's `visual`, and whether the
- * Visual mode can be used.
+ * Visual mode can be used. During a rebuild it stays usable, ranking only
+ * the images already embedded with the current model.
  */
 export function visualStatusText(visual) {
+  const rebuilding = rebuildLabel(visual);
   switch (visual?.state) {
     case "available":
       return {
         usable: true,
-        text: `Visual Search ready: ${visual.embedded} of ${visual.images} images embedded with ${visual.model}`,
+        text: rebuilding
+          ? `Visual Search ready: ${rebuilding} images with ${visual.model}`
+          : `Visual Search ready: ${visual.embedded} of ${visual.images} images embedded with ${visual.model}`,
       };
-    case "unavailable":
-      return { usable: false, text: `Visual Search unavailable: ${visual.error ?? "Immich ML is not answering"}` };
+    case "unavailable": {
+      const text = `Visual Search unavailable: ${visual.error ?? "Immich ML is not answering"}`;
+      return { usable: false, text: rebuilding ? `${text} (${rebuilding} waits for Immich)` : text };
+    }
     default:
       return { usable: false, text: "Visual Search is off. Switch it on in the Immich settings below." };
   }

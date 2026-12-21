@@ -48,14 +48,17 @@ export async function* allMessages(messages, list) {
  * Sends a Blob's bytes as Upload Blob chunks, one at a time: each waits until
  * the shim has stored the previous one. Returns the daemon's reply to the
  * last chunk, normally `{job: "queued"}`. With `forceOcr` the daemon
- * re-extracts the Blob with forced OCR.
+ * re-extracts the Blob with forced OCR. With `embedOnly` it only makes the
+ * image's embedding from the current model and replies `{queued}`
+ * (ADR-0003).
  */
-export async function uploadBlob(daemon, hash, mime, bytes, { forceOcr } = {}) {
+export async function uploadBlob(daemon, hash, mime, bytes, { forceOcr, embedOnly } = {}) {
   for (let offset = 0; ; offset += CHUNK_SIZE) {
     const chunk = bytes.subarray(offset, offset + CHUNK_SIZE);
     const done = offset + CHUNK_SIZE >= bytes.length;
     const body = { op: "upload_blob", hash, mime, offset, data: toBase64(chunk), done };
     if (forceOcr !== undefined) body.force_ocr = forceOcr;
+    if (embedOnly) body.embed_only = true;
     const reply = await daemon.request(body);
     if (done) return reply;
   }
