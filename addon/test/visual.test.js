@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { immichUpdate, searchMessage, visualStatusText } from "../core/visual.js";
+import { immichUpdate, rebuildLabel, searchMessage, visualStatusText } from "../core/visual.js";
 
 test("text mode sends Text Search with the query", () => {
   assert.deepEqual(searchMessage("text", "invoice", { sender: "bank" }, 20, 10), {
@@ -36,6 +36,27 @@ test("unavailable Visual Search gives Immich's error", () => {
   });
   assert.equal(usable, false);
   assert.equal(text, "Visual Search unavailable: cannot reach Immich ML: connection refused");
+});
+
+test("during a rebuild Visual Search stays usable and shows rebuilding N/M", () => {
+  const { text, usable } = visualStatusText({
+    state: "available", model: "ViT-B-32__openai", embedded: 3, images: 14, rebuild: { done: 3, total: 14, queued: 2 },
+  });
+  assert.equal(usable, true);
+  assert.equal(text, "Visual Search ready: rebuilding 3/14 images with ViT-B-32__openai");
+});
+
+test("a rebuild waiting for Immich says so", () => {
+  const { text } = visualStatusText({
+    state: "unavailable", model: "m", embedded: 3, images: 14, error: "connection refused", rebuild: { done: 3, total: 14, queued: 0 },
+  });
+  assert.equal(text, "Visual Search unavailable: connection refused (rebuilding 3/14 waits for Immich)");
+});
+
+test("rebuild progress is a short label, empty when there is no rebuild", () => {
+  assert.equal(rebuildLabel({ state: "available", rebuild: { done: 3, total: 14, queued: 0 } }), "rebuilding 3/14");
+  assert.equal(rebuildLabel({ state: "available", embedded: 14, images: 14 }), "");
+  assert.equal(rebuildLabel(undefined), "");
 });
 
 test("a Status from an older daemon has no Visual Search", () => {

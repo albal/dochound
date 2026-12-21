@@ -60,6 +60,14 @@ test("skip counts are described with only the reasons that occur", () => {
   assert.equal(describeSkipped(undefined), "");
 });
 
+test("the title shows an embedding rebuild's progress on a line of its own", () => {
+  const visual = { state: "available", model: "m", embedded: 3, images: 14, rebuild: { done: 3, total: 14, queued: 1 } };
+  const badge = badgeFor({ ...status({ indexed: 14 }), visual });
+  assert.equal(badge.text, "", "a rebuild is not Jobs to do");
+  assert.equal(badge.title, "DocHound: 0 queued, 0 extracting, 14 indexed, 0 failed\nVisual Search: rebuilding 3/14");
+  assert.doesNotMatch(badgeFor({ ...status({ indexed: 14 }), visual: { ...visual, rebuild: undefined } }).title, /rebuilding/);
+});
+
 test("very large counts are shortened to fit the badge", () => {
   assert.equal(badgeFor(status({ queued: 12_345 })).text, "12k");
 });

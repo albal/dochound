@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use dochound_protocol::{
-    Account, JobCounts, JobError, JobState, RecordSighting, SearchFilters, SearchResult,
+    Account, JobCounts, JobError, JobState, RebuildBlob, RecordSighting, SearchFilters, SearchResult,
     SightingSummary, SkipReason, SkippedCounts, SkippedSighting, VisualResult, MATCH_END, MATCH_START,
     MAX_REPLY_RESULTS_BYTES,
 };
@@ -99,7 +99,7 @@ const RECONCILE_SESSION_MS: i64 = 60 * 60 * 1000;
 /// One row per image Blob the daemon has had the bytes of. `vector` is the
 /// embedding `model` made, as little-endian f32s; it is NULL, with `error`
 /// saying why, when none could be made. Rows whose model is not the
-/// current one, or with no vector, are what a rebuild (ticket #12) redoes.
+/// current one, or with no vector, are what a rebuild redoes (ADR-0003).
 const EMBEDDINGS_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS image_embeddings (
     blob_id INTEGER PRIMARY KEY REFERENCES blobs(id) ON DELETE CASCADE,
@@ -110,6 +110,29 @@ CREATE TABLE IF NOT EXISTS image_embeddings (
 );
 CREATE INDEX IF NOT EXISTS image_embeddings_model ON image_embeddings(model);
 ";
+
+/// Columns added to `image_embeddings` for rebuilding, each added to an
+/// Index made before them.
+const EMBEDDING_REBUILD_COLUMNS: [(&str, &str); 4] = [
+    // A model Immich could not embed this image with although it was up:
+    // the rebuild does not try it again with that model.
+    ("failed_model", "TEXT"),
+    // Embed-only work: 'queued' or 'running', NULL when there is none.
+    ("embed_job", "TEXT"),
+    // The staging file of queued or running embed-only work.
+    ("embed_staging", "TEXT"),
+    ("embed_queued_at", "INTEGER"),
+];
+
+/// SQL true for an `image_embeddings` row `e` that needs an embedding from
+/// the model given as `?1`.
+const NEEDS_EMBEDDING: &str =
+    "(e.model IS NOT ?1 OR e.vector IS NULL) AND e.failed_model IS NOT ?1";
+
+/// SQL true for a Blob `b` with a Sighting that has a Location: one the
+/// add-on may be able to fetch again.
+const HAS_LOCATED_SIGHTING: &str = "EXISTS (SELECT 1 FROM sightings s JOIN locations l ON l.sighting_id = s.id
+    WHERE s.hash = b.hash)";
 
 /// Version 1 ran Jobs inline, so it had no queue columns.
 const MIGRATE_1_TO_2: &str = "
@@ -141,8 +164,8 @@ pub struct Removed {
     pub locations: u32,
     pub sightings: u32,
     pub blobs: u32,
-    /// Staging files of the queued Jobs dropped with their Blobs, for the
-    /// daemon to delete.
+    /// Staging files of the queued Jobs and embed-only work dropped with
+    /// their Blobs, for the daemon to delete.
     pub staging: Vec<String>,
 }
 
@@ -152,6 +175,13 @@ pub struct Reconciled {
     pub removed: Removed,
     pub skipped: Vec<SkippedSighting>,
     pub has_more_skipped: bool,
+}
+
+/// Embed-only work taken from the queue to run.
+#[derive(Debug, Clone)]
+pub struct EmbedJob {
+    pub hash: String,
+    pub staging: Option<String>,
 }
 
 /// A Blob row as the daemon needs it.
@@ -183,6 +213,16 @@ impl Index {
         conn.execute_batch(SETTINGS_SCHEMA)?;
         conn.execute_batch(RECONCILE_SCHEMA)?;
         conn.execute_batch(EMBEDDINGS_SCHEMA)?;
+        for (column, kind) in EMBEDDING_REBUILD_COLUMNS {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('image_embeddings') WHERE name = ?1)",
+                [column],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE image_embeddings ADD COLUMN {column} {kind}"))?;
+            }
+        }
         Ok(Index { conn })
     }
 
@@ -553,15 +593,135 @@ impl Index {
     pub fn requeue_interrupted(&mut self) -> Result<()> {
         self.conn
             .execute("UPDATE blobs SET job_state = 'queued' WHERE job_state = 'extracting'", [])?;
+        self.conn
+            .execute("UPDATE image_embeddings SET embed_job = 'queued' WHERE embed_job = 'running'", [])?;
         Ok(())
     }
 
-    /// Whether any Job is queued.
+    /// Whether any Job, or any embed-only work, is queued.
     pub fn has_queued_jobs(&self) -> Result<bool> {
-        self.conn
-            .query_row("SELECT EXISTS (SELECT 1 FROM blobs WHERE job_state = 'queued')", [], |r| {
-                r.get(0)
-            })
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM blobs WHERE job_state = 'queued')
+                 OR EXISTS (SELECT 1 FROM image_embeddings WHERE embed_job = 'queued')",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    /// Whether embed-only work for the Blob is queued or running.
+    pub fn has_embed_job(&self, hash: &str) -> Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM image_embeddings e JOIN blobs b ON b.id = e.blob_id
+                 WHERE b.hash = ?1 AND e.embed_job IS NOT NULL)",
+            [hash],
+            |r| r.get(0),
+        )
+    }
+
+    /// Queues embed-only work for a Blob the Index has, keeping its
+    /// staging file for it.
+    pub fn queue_embed_job(&mut self, hash: &str, staging: &str, now_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO image_embeddings (blob_id, embed_job, embed_staging, embed_queued_at)
+             SELECT id, 'queued', ?2, ?3 FROM blobs WHERE hash = ?1
+             ON CONFLICT (blob_id) DO UPDATE SET embed_job = 'queued',
+                 embed_staging = excluded.embed_staging, embed_queued_at = excluded.embed_queued_at",
+            params![hash, staging, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Takes the oldest queued embed-only work and marks it running. Call
+    /// it only when no ordinary Job is queued: those go first.
+    pub fn start_next_embed_job(&mut self) -> Result<Option<EmbedJob>> {
+        let tx = self.conn.transaction()?;
+        let job = tx
+            .query_row(
+                "SELECT b.hash, e.embed_staging, e.blob_id FROM image_embeddings e JOIN blobs b ON b.id = e.blob_id
+                 WHERE e.embed_job = 'queued' ORDER BY e.embed_queued_at, e.blob_id LIMIT 1",
+                [],
+                |r| Ok((EmbedJob { hash: r.get(0)?, staging: r.get(1)? }, r.get::<_, i64>(2)?)),
+            )
+            .optional()?;
+        if let Some((_, id)) = &job {
+            tx.execute("UPDATE image_embeddings SET embed_job = 'running' WHERE blob_id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(job.map(|(j, _)| j))
+    }
+
+    /// Ends the Blob's embed-only work.
+    pub fn finish_embed_job(&mut self, hash: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE image_embeddings SET embed_job = NULL, embed_staging = NULL, embed_queued_at = NULL
+             WHERE blob_id = (SELECT id FROM blobs WHERE hash = ?1)",
+            [hash],
+        )?;
+        Ok(())
+    }
+
+    /// Records that Immich, though up, could not embed the image with
+    /// `model`, so the rebuild doesn't ask for it again.
+    pub fn embedding_failed_for_model(&mut self, hash: &str, model: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE image_embeddings SET failed_model = ?2
+             WHERE blob_id = (SELECT id FROM blobs WHERE hash = ?1)",
+            params![hash, model],
+        )?;
+        Ok(())
+    }
+
+    /// Image Blobs that need an embedding from `model` and that the add-on
+    /// can fetch, with hashes after `after`, in hash order (see
+    /// [`dochound_protocol::EmbeddingsToRebuild`]). Returns the page and
+    /// the `after` of the next one.
+    pub fn embeddings_to_rebuild(
+        &self,
+        model: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<RebuildBlob>, Option<String>)> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT b.hash FROM image_embeddings e JOIN blobs b ON b.id = e.blob_id
+             WHERE {NEEDS_EMBEDDING} AND e.embed_job IS NULL
+               AND b.job_state NOT IN ('queued', 'extracting')
+               AND {HAS_LOCATED_SIGHTING} AND b.hash > ?2
+             ORDER BY b.hash LIMIT ?3"
+        ))?;
+        let hashes: Vec<String> = stmt
+            .query_map(params![model, after.unwrap_or(""), i64::from(limit) + 1], |r| r.get(0))?
+            .collect::<Result<_>>()?;
+        let more = hashes.len() > limit as usize;
+        let mut page = PageBuilder::new(0);
+        let mut last = None;
+        for hash in hashes.into_iter().take(limit as usize) {
+            let Some((sighting, _)) = self.card_for(&hash, &SearchFilters::default())? else {
+                continue;
+            };
+            page.push(Some(RebuildBlob { hash: hash.clone(), sighting }));
+            if page.full {
+                break;
+            }
+            last = Some(hash);
+        }
+        let more = more || page.full;
+        let page = page.finish(false);
+        Ok((page.items, last.filter(|_| more)))
+    }
+
+    /// How many image Blobs the add-on can fetch still need an embedding
+    /// from `model` (counting those queued), and how many have embed-only
+    /// work queued or running.
+    pub fn rebuild_counts(&self, model: &str) -> Result<(u32, u32)> {
+        self.conn.query_row(
+            &format!(
+                "SELECT coalesce(sum({NEEDS_EMBEDDING} AND (e.embed_job IS NOT NULL OR {HAS_LOCATED_SIGHTING})), 0),
+                        coalesce(sum(e.embed_job IS NOT NULL), 0)
+                 FROM image_embeddings e JOIN blobs b ON b.id = e.blob_id"
+            ),
+            [model],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     pub fn job_counts(&self) -> Result<JobCounts> {
@@ -682,7 +842,7 @@ impl Index {
             "INSERT INTO image_embeddings (blob_id, model, dim, vector, error)
              SELECT id, ?2, ?3, ?4, ?5 FROM blobs WHERE hash = ?1
              ON CONFLICT (blob_id) DO UPDATE SET model = excluded.model, dim = excluded.dim,
-                 vector = excluded.vector, error = excluded.error
+                 vector = excluded.vector, error = excluded.error, failed_model = NULL
              -- A failure never replaces an embedding the Blob already has.
              WHERE excluded.vector IS NOT NULL OR image_embeddings.vector IS NULL",
             params![hash, model, dim, vector, error],
@@ -1078,6 +1238,16 @@ fn delete_unsighted_blobs(conn: &Connection, hashes: &[String]) -> Result<Remove
             })
             .optional()?;
         let Some((id, state, staging)) = blob else { continue };
+        // Queued embed-only work goes too; running work owns its file.
+        let embed_staging: Option<String> = conn
+            .query_row(
+                "SELECT embed_staging FROM image_embeddings WHERE blob_id = ?1 AND embed_job = 'queued'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        removed.staging.extend(embed_staging);
         conn.execute("DELETE FROM blob_text WHERE rowid = ?1", [id])?;
         conn.execute("DELETE FROM image_embeddings WHERE blob_id = ?1", [id])?;
         conn.execute("DELETE FROM blobs WHERE id = ?1", [id])?;

@@ -138,6 +138,7 @@ impl Harness {
             mime: "text/plain".into(),
             staging,
             force_ocr,
+            embed_only: false,
         }))
     }
 

@@ -18,9 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
-    CheckBlob, ErrorCode, JobState, ListSightings, MoveLocation, ReconcileFolder, ReconcileMessage,
-    RecordSighting, RemoveLocation, Reply, Request, SearchFilters, Settings, SettingsUpdate, TextSearch,
-    UploadBlob, VisualSearch, VisualState, VisualStatus, RECENT_ERRORS,
+    CheckBlob, EmbeddingsToRebuild, ErrorCode, JobState, ListSightings, MoveLocation, RebuildProgress,
+    ReconcileFolder, ReconcileMessage, RecordSighting, RemoveLocation, Reply, Request, SearchFilters,
+    Settings, SettingsUpdate, TextSearch, UploadBlob, VisualSearch, VisualState, VisualStatus, RECENT_ERRORS,
 };
 use sha2::{Digest, Sha256};
 
@@ -31,7 +31,7 @@ pub mod server;
 pub mod visual;
 
 use extract::{ExtractOptions, Extractor, Pipeline};
-use index::{Index, QueuedJob, Removed};
+use index::{EmbedJob, Index, QueuedJob, Removed};
 use visual::{Embedder, Health, NoEmbedder, Target};
 
 /// A handle on the daemon. Cheap to share: worker threads hold the same state.
@@ -110,6 +110,7 @@ impl Daemon {
             Request::UpdateSettings(u) => inner.update_settings(u),
             Request::Status => inner.status(),
             Request::VisualSearch(q) => inner.visual_search(&q),
+            Request::EmbeddingsToRebuild(r) => inner.embeddings_to_rebuild(&r),
         };
         result.unwrap_or_else(|e| e)
     }
@@ -168,7 +169,14 @@ impl Inner {
     /// says whether it is up.
     fn visual_status(&self) -> Result<VisualStatus, Reply> {
         let model = self.settings().immich.model.clone();
-        let (embedded, images) = self.index().embedding_counts(&model).map_err(internal)?;
+        let (embedded, images, left, queued) = {
+            let index = self.index();
+            let (embedded, images) = index.embedding_counts(&model).map_err(internal)?;
+            let (left, queued) = index.rebuild_counts(&model).map_err(internal)?;
+            (embedded, images, left, queued)
+        };
+        let enabled = self.settings().immich.enabled;
+        let rebuild = (enabled && left > 0).then_some(RebuildProgress { done: embedded, total: images, queued });
         let (state, error) = match self.visual_target() {
             None => (VisualState::Disabled, None),
             Some(target) => {
@@ -183,7 +191,19 @@ impl Inner {
                 }
             }
         };
-        Ok(VisualStatus { state, model, error, embedded, images })
+        Ok(VisualStatus { state, model, error, embedded, images, rebuild })
+    }
+
+    fn embeddings_to_rebuild(&self, r: &EmbeddingsToRebuild) -> Result<Reply, Reply> {
+        if let Some(after) = &r.after {
+            check_hash_format(after)?;
+        }
+        let model = self.settings().immich.model.clone();
+        let (blobs, next_after) = self
+            .index()
+            .embeddings_to_rebuild(&model, r.after.as_deref(), r.limit.clamp(1, MAX_PAGE))
+            .map_err(internal)?;
+        Ok(Reply::EmbeddingsToRebuild { blobs, next_after })
     }
 
     /// The embedding of an image Blob's staged bytes, made during its Job
@@ -194,20 +214,35 @@ impl Inner {
             return None;
         }
         let Some(target) = self.visual_target() else {
-            return Some(Embedding { model: None, vector: Err("Visual Search was off".into()) });
+            return Some(Embedding { model: None, vector: Err("Visual Search was off".into()), images_fault: false });
         };
         match self.index().has_embedding(hash, &target.model) {
             Ok(true) => return None,
             Ok(false) => {}
             Err(e) => eprintln!("dochound-daemon: cannot look up the embedding of {hash}: {e}"),
         }
-        let vector = match fs::metadata(file) {
-            Ok(m) if m.len() > MAX_EMBED_BYTES => Err("the image is too large to embed".to_string()),
-            _ => fs::read(file)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| self.call_immich(&target, |e| e.embed_image(&target, &bytes))),
+        let (vector, images_fault) = match fs::metadata(file) {
+            Ok(m) if m.len() > MAX_EMBED_BYTES => (Err("the image is too large to embed".to_string()), true),
+            _ => match fs::read(file) {
+                Err(e) => (Err(e.to_string()), false),
+                Ok(bytes) => match self.call_immich(&target, |e| e.embed_image(&target, &bytes)) {
+                    Ok(v) => (Ok(v), false),
+                    // Immich being up says the image itself is the trouble.
+                    Err(e) => (Err(e), self.call_immich(&target, |e| e.check(&target)).is_ok()),
+                },
+            },
         };
-        Some(Embedding { model: Some(target.model), vector })
+        Some(Embedding { model: Some(target.model), vector, images_fault })
+    }
+
+    /// Stores what [`Self::embed_staged`] made.
+    fn store_embedding(&self, hash: &str, e: &Embedding) -> index::Result<()> {
+        let mut index = self.index();
+        index.store_embedding(hash, e.model.as_deref(), e.vector.as_deref().map_err(String::as_str))?;
+        match (&e.model, e.images_fault) {
+            (Some(model), true) => index.embedding_failed_for_model(hash, model),
+            _ => Ok(()),
+        }
     }
 
     fn visual_search(&self, q: &VisualSearch) -> Result<Reply, Reply> {
@@ -277,7 +312,7 @@ impl Inner {
             jobs: index.job_counts().map_err(internal)?,
             paused,
             recent_errors: index.recent_errors(RECENT_ERRORS).map_err(internal)?,
-            visual,
+            visual: Box::new(visual),
             skipped: index.skipped_counts().map_err(internal)?,
         })
     }
@@ -497,6 +532,9 @@ impl Inner {
                 format!("expected {} but the bytes hash to {actual}", u.hash),
             ));
         }
+        if u.embed_only {
+            return self.queue_embed_job(&u.hash, staged);
+        }
 
         {
             let mut index = self.index();
@@ -527,7 +565,36 @@ impl Inner {
         Ok(queued())
     }
 
+    /// Queues embed-only work for an image Blob the Index has (ADR-0003),
+    /// unless there is nothing for it to do.
+    fn queue_embed_job(self: &Arc<Self>, hash: &str, staged: StagedFile) -> Result<Reply, Reply> {
+        let Some(target) = self.visual_target() else {
+            return Err(Reply::error(ErrorCode::VisualUnavailable, "Visual Search is switched off"));
+        };
+        {
+            let mut index = self.index();
+            let Some(blob) = index.blob(hash).map_err(internal)? else {
+                return Err(bad_request("the daemon does not have this Blob; upload it without embed_only"));
+            };
+            if index.has_embed_job(hash).map_err(internal)? {
+                return Ok(Reply::EmbeddingQueued { queued: true });
+            }
+            let own_job = matches!(blob.job_state, JobState::Queued | JobState::Extracting);
+            if own_job
+                || !extract::is_image(&staged.0)
+                || index.has_embedding(hash, &target.model).map_err(internal)?
+            {
+                return Ok(Reply::EmbeddingQueued { queued: false });
+            }
+            index.queue_embed_job(hash, staged.name(), now_ms()).map_err(internal)?;
+        }
+        staged.keep();
+        self.dispatch();
+        Ok(Reply::EmbeddingQueued { queued: true })
+    }
+
     /// Starts queued Jobs, oldest first, while the settings allow more.
+    /// Embed-only work starts only when no ordinary Job is waiting.
     fn dispatch(self: &Arc<Self>) {
         let mut running = self.running();
         loop {
@@ -538,8 +605,16 @@ impl Inner {
             if paused || *running >= limit {
                 return;
             }
-            let job = match self.index().start_next_job() {
-                Ok(Some(job)) => job,
+            let next = {
+                let mut index = self.index();
+                match index.start_next_job() {
+                    Ok(Some(job)) => Ok(Some(Work::Job(job))),
+                    Ok(None) => index.start_next_embed_job().map(|j| j.map(Work::Embed)),
+                    Err(e) => Err(e),
+                }
+            };
+            let work = match next {
+                Ok(Some(work)) => work,
                 Ok(None) => return,
                 Err(e) => {
                     eprintln!("dochound-daemon: cannot start a Job: {e}");
@@ -548,8 +623,31 @@ impl Inner {
             };
             *running += 1;
             let inner = Arc::clone(self);
-            thread::spawn(move || inner.run_job(job));
+            match work {
+                Work::Job(job) => thread::spawn(move || inner.run_job(job)),
+                Work::Embed(job) => thread::spawn(move || inner.run_embed_job(job)),
+            };
         }
+    }
+
+    /// Embeds one image Blob's staged bytes with the current model, and
+    /// nothing else: no text extraction, no OCR.
+    fn run_embed_job(self: Arc<Self>, job: EmbedJob) {
+        let embedding = match job.staging.as_deref().map(|name| StagedFile::new(&self.staging_dir, name)) {
+            Some(Ok(staged)) if staged.0.exists() => self.embed_staged(&job.hash, &staged.0),
+            // The bytes are gone; the Blob stays on the rebuild list.
+            _ => None,
+        };
+        let stored = match &embedding {
+            Some(e) => self.store_embedding(&job.hash, e),
+            None => Ok(()),
+        }
+        .and_then(|_| self.index().finish_embed_job(&job.hash));
+        if let Err(e) = stored {
+            eprintln!("dochound-daemon: cannot record the embedding of {}: {e}", job.hash);
+        }
+        *self.running() -= 1;
+        self.dispatch();
     }
 
     /// Runs one Job to its end, deleting its staging file before recording
@@ -567,20 +665,16 @@ impl Inner {
         };
         let stored = {
             let mut index = self.index();
-            let text = match outcome {
+            match outcome {
                 Ok(x) => index.store_text(&job.hash, &x.method, x.language.as_deref(), &x.text, now_ms()),
                 Err(e) => index.fail_job(&job.hash, &e, now_ms()),
-            };
-            let embedded = match &embedding {
-                Some(e) => index.store_embedding(
-                    &job.hash,
-                    e.model.as_deref(),
-                    e.vector.as_deref().map_err(String::as_str),
-                ),
-                None => Ok(()),
-            };
-            text.and(embedded)
+            }
         };
+        let embedded = match &embedding {
+            Some(e) => self.store_embedding(&job.hash, e),
+            None => Ok(()),
+        };
+        let stored = stored.and(embedded);
         if let Err(e) = stored {
             eprintln!("dochound-daemon: cannot record the Job for {}: {e}", job.hash);
         }
@@ -593,6 +687,14 @@ impl Inner {
 struct Embedding {
     model: Option<String>,
     vector: Result<Vec<f32>, String>,
+    /// The failure was the image's, not Immich's: Immich was up.
+    images_fault: bool,
+}
+
+/// What the dispatcher starts.
+enum Work {
+    Job(QueuedJob),
+    Embed(EmbedJob),
 }
 
 /// Larger images are not sent to Immich.
@@ -626,6 +728,10 @@ impl StagedFile {
             ));
         }
         Ok(StagedFile(staging_dir.join(name)))
+    }
+
+    fn name(&self) -> &str {
+        self.0.file_name().and_then(|n| n.to_str()).unwrap_or_default()
     }
 
     /// Keeps the file for a queued Job, which deletes it when it ends.

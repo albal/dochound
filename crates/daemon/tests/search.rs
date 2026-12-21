@@ -58,6 +58,7 @@ impl Harness {
             mime: "text/plain".into(),
             staging: name,
             force_ocr: false,
+            embed_only: false,
         }));
         assert!(matches!(reply, Reply::BlobUploaded { .. }), "{reply:?}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

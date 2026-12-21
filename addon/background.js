@@ -7,6 +7,7 @@ import { createIndexer } from "./core/indexer.js";
 import { badgeFor, createJobActions, createStatusPoller } from "./core/jobs.js";
 import { createNewMailWatcher } from "./core/new-mail.js";
 import { createMessageOpener } from "./core/open-message.js";
+import { createEmbeddingRebuilder } from "./core/rebuild.js";
 
 const NATIVE_HOST = "dochound";
 const MENU_INDEX = "dochound-index";
@@ -45,7 +46,10 @@ async function showStatus(status) {
 
 const statusPoller = createStatusPoller({
   daemon: daemonApi,
-  onStatus: (status) => showStatus(status).catch((e) => console.warn("DocHound: badge:", e)),
+  onStatus: (status) => {
+    showStatus(status).catch((e) => console.warn("DocHound: badge:", e));
+    rebuildIfNeeded(status);
+  },
   onError: (e) => console.warn("DocHound: cannot read the daemon's status:", e.message),
 });
 
@@ -59,6 +63,37 @@ const opener = createMessageOpener({
 
 // Retry and re-extract find the message the way Open Message does.
 const jobActions = createJobActions({ messages: browser.messages, locate: opener.locate, daemon: daemonApi });
+
+// Rebuilds image embeddings after a model change, and fills in images
+// indexed while Visual Search was off, a few at a time while Thunderbird
+// is open (ADR-0003). Its Status checks keep the badge and search tab live.
+const rebuilder = createEmbeddingRebuilder({
+  daemon: daemonApi,
+  messages: browser.messages,
+  locate: opener.locate,
+  onProgress: (status) => showStatus(status).catch((e) => console.warn("DocHound: badge:", e)),
+});
+
+function rebuildEmbeddings() {
+  rebuilder
+    .run()
+    .then((result) => {
+      if (!result) return;
+      for (const s of result.skipped) console.warn(`DocHound: cannot embed ${s.filename} again: ${s.error}`);
+      if (result.embedded || result.stopped) {
+        console.info(
+          `DocHound: embedding rebuild: ${result.embedded} images sent` +
+            (result.stopped ? `, stopped (${result.stopped})` : ""),
+        );
+      }
+    })
+    .catch((e) => console.warn("DocHound: embedding rebuild stopped:", e.message));
+}
+
+/** Starts a rebuild when Status says one is due and Visual Search can do it. */
+function rebuildIfNeeded(status) {
+  if (status?.visual?.rebuild && status.visual.state === "available") rebuildEmbeddings();
+}
 
 /**
  * Runs one indexing action and reports it on the toolbar button. Runs one
@@ -108,8 +143,12 @@ browser.runtime.onInstalled.addListener(() => {
   browser.menus.create({ id: MENU_INDEX_FOLDER, title: "Index folder", contexts: ["folder_pane"] });
 });
 
-// Show Jobs a daemon kept working on while Thunderbird was closed.
-browser.runtime.onStartup.addListener(() => statusPoller.kick());
+// Show Jobs a daemon kept working on while Thunderbird was closed, and
+// carry on with any embedding rebuild.
+browser.runtime.onStartup.addListener(() => {
+  statusPoller.kick();
+  rebuildEmbeddings();
+});
 
 /** Folders that hold their own messages; virtual, unified and tag folders only mirror others. */
 function isRealFolder(folder) {
@@ -197,7 +236,13 @@ browser.runtime.onMessage.addListener((message) => {
         limit: message.limit ?? 20,
       });
     case "update_immich_settings":
-      return getDaemon().request({ op: "update_settings", immich: message.immich });
+      // A new model, or switching Visual Search on, may start a rebuild.
+      return getDaemon()
+        .request({ op: "update_settings", immich: message.immich })
+        .then((reply) => {
+          rebuildEmbeddings();
+          return reply;
+        });
     case "open_message":
       return opener.open(message.sighting);
     case "list_sightings":
@@ -211,6 +256,7 @@ browser.runtime.onMessage.addListener((message) => {
     case "status":
       return getDaemon().request({ op: "status" }).then((status) => {
         if (status.jobs.queued || status.jobs.extracting) statusPoller.kick();
+        rebuildIfNeeded(status);
         return status;
       });
     case "get_settings":

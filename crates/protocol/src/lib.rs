@@ -47,6 +47,7 @@ pub enum Request {
     TextSearch(TextSearch),
     VisualSearch(VisualSearch),
     ListSightings(ListSightings),
+    EmbeddingsToRebuild(EmbeddingsToRebuild),
     /// Settings: replies with the current [`Settings`].
     GetSettings,
     /// Settings: changes the fields given and replies with the result.
@@ -393,6 +394,12 @@ pub struct UploadBlob {
     /// text the PDF has.
     #[serde(default)]
     pub force_ocr: bool,
+    /// Only make the image's embedding from the current model: no text
+    /// extraction and no OCR. This is how the add-on rebuilds embeddings
+    /// (ADR-0003). The daemon must already have the Blob. It queues the
+    /// work behind every ordinary Job and replies [`Reply::EmbeddingQueued`].
+    #[serde(default)]
+    pub embed_only: bool,
 }
 
 /// One chunk of Upload Blob as the add-on sends it to the shim.
@@ -410,6 +417,9 @@ pub struct UploadChunk {
     /// Passed on to [`UploadBlob::force_ocr`]; read from the last chunk.
     #[serde(default)]
     pub force_ocr: bool,
+    /// Passed on to [`UploadBlob::embed_only`]; read from the last chunk.
+    #[serde(default)]
+    pub embed_only: bool,
 }
 
 /// Text Search over extracted text and filenames.
@@ -515,6 +525,33 @@ pub struct ListSightings {
     pub limit: u32,
 }
 
+/// Embeddings to Rebuild: the image Blobs that need an embedding from the
+/// current model, each with a Sighting to fetch it again from, a page at a
+/// time in hash order (ADR-0003). A Blob is listed when its embedding is
+/// from another model or missing (as for images indexed while Visual
+/// Search was off, or Immich was down), unless Immich already failed to
+/// embed it with the current model, work for it is already queued, or none
+/// of its Sightings has a Location left.
+///
+/// Blobs drop out of the list as they are embedded, so the add-on pages
+/// with `after` (the previous reply's `next_after`) rather than an offset.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingsToRebuild {
+    /// List Blobs whose hash sorts after this one; `None` from the start.
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+}
+
+/// An image Blob to embed again, and where to fetch its bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RebuildBlob {
+    pub hash: String,
+    /// The newest Sighting of the Blob that still has a Location.
+    pub sighting: SightingSummary,
+}
+
 /// A reply to a request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
@@ -595,6 +632,17 @@ pub enum Reply {
         #[serde(default)]
         next_offset: Option<u32>,
     },
+    /// The answer to Embeddings to Rebuild.
+    EmbeddingsToRebuild {
+        blobs: Vec<RebuildBlob>,
+        /// The `after` of the next page; `None` on the last page.
+        #[serde(default)]
+        next_after: Option<String>,
+    },
+    /// The answer to an `embed_only` Upload Blob. `queued` is false when
+    /// there was nothing to do: the Blob is not an image, already has an
+    /// embedding from the current model, or its own Job will make one.
+    EmbeddingQueued { queued: bool },
     // Boxed: Settings is much bigger than the other replies.
     Settings(Box<Settings>),
     Status {
@@ -604,10 +652,11 @@ pub enum Reply {
         /// The most recently failed Jobs, newest first (at most
         /// [`RECENT_ERRORS`]).
         recent_errors: Vec<JobError>,
-        /// Whether Visual Search can be used, and how many images have an
-        /// embedding from the current model.
+        /// Whether Visual Search can be used, how many images have an
+        /// embedding from the current model, and any rebuild's progress.
+        /// Boxed: it is much bigger than the other replies.
         #[serde(default)]
-        visual: VisualStatus,
+        visual: Box<VisualStatus>,
         /// Skipped Sightings by reason, separate from the Job counts:
         /// skipping is never a Job state.
         #[serde(default)]
@@ -658,7 +707,23 @@ pub struct VisualStatus {
     /// Every image Blob the daemon has had the bytes of.
     #[serde(default)]
     pub images: u32,
-    // Ticket #12 adds the progress of a rebuild after a model change here.
+    /// Set while Visual Search is switched on and some image Blobs still
+    /// need an embedding from `model` (after a model change, say); shown as
+    /// "rebuilding N/M". `None` when there is nothing left to rebuild.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<RebuildProgress>,
+}
+
+/// The progress of rebuilding image embeddings for the current model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebuildProgress {
+    /// N: image Blobs with an embedding from the current model.
+    pub done: u32,
+    /// M: every image Blob.
+    pub total: u32,
+    /// Embed-only uploads waiting or running. The add-on waits for these to
+    /// finish before sending more, so few image bytes are staged at once.
+    pub queued: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

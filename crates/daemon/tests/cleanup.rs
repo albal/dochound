@@ -78,6 +78,7 @@ impl Harness {
             mime: "application/pdf".into(),
             staging,
             force_ocr: false,
+            embed_only: false,
         }))
     }
 
