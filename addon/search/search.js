@@ -1,7 +1,9 @@
 // The DocHound search tab: runs Text Search and opens the matching message.
 
 import { accountKey } from "../core/indexer.js";
+import { describeSkipped } from "../core/jobs.js";
 import { buildFilters, folderPaths, othersLabel } from "../core/search-request.js";
+import { encryptedMailUpdate, EXTRACTABLE_TYPES, skipSettingsUpdate } from "../core/skips.js";
 
 const PAGE_SIZE = 20;
 
@@ -21,6 +23,13 @@ const errorList = document.getElementById("error-list");
 const errorTemplate = document.getElementById("error-item");
 const otherTemplate = document.getElementById("other-sighting");
 const moreButton = document.getElementById("more");
+const skipCounts = document.getElementById("skip-counts");
+const skipForm = document.getElementById("skip-form");
+const maxSizeInput = document.getElementById("max-size");
+const allowedInput = document.getElementById("types-allowed");
+const deniedInput = document.getElementById("types-denied");
+const encryptedAccounts = document.getElementById("encrypted-accounts");
+const skipSettingsStatus = document.getElementById("skip-settings-status");
 const accountSelect = document.getElementById("filter-account");
 const folderList = document.getElementById("folder-paths");
 
@@ -151,8 +160,11 @@ function renderResult(result, filters) {
 
 let paused = false;
 
-function renderStatus({ jobs, paused: isPaused, recent_errors: errors }) {
+function renderStatus({ jobs, paused: isPaused, recent_errors: errors, skipped }) {
   paused = isPaused;
+  const skips = describeSkipped(skipped);
+  skipCounts.hidden = !skips;
+  skipCounts.textContent = skips ? `Skipped attachments: ${skips}` : "";
   jobCounts.textContent =
     `${jobs.queued} queued · ${jobs.extracting} extracting · ${jobs.indexed} indexed · ${jobs.failed} failed` +
     (paused ? " · paused" : "");
@@ -180,6 +192,7 @@ async function refreshStatus() {
     renderStatus(await browser.runtime.sendMessage({ type: "status" }));
     const settings = await browser.runtime.sendMessage({ type: "get_settings" });
     concurrencyInput.value = settings.concurrency;
+    renderSkipSettings(settings);
   } catch (e) {
     jobCounts.textContent = `Cannot reach the DocHound daemon: ${e.message}`;
   }
@@ -198,6 +211,65 @@ pauseButton.addEventListener("click", () => updateJobSettings({ paused: !paused 
 concurrencyInput.addEventListener("change", () => {
   const n = Number(concurrencyInput.value);
   if (Number.isInteger(n) && n >= 1) updateJobSettings({ concurrency: n });
+});
+
+// What to skip: the size limit, file types and the per-Account encrypted
+// mail opt-in.
+
+/** Account keys and names, filled in by loadAccounts. */
+const accountNames = new Map();
+let skipSettings = null;
+
+document.getElementById("types-hint").textContent =
+  `File types are extensions separated by spaces or commas. DocHound can index ${EXTRACTABLE_TYPES.join(", ")}.`;
+
+function renderSkipSettings(settings) {
+  skipSettings = settings;
+  if (document.activeElement?.form !== skipForm) {
+    maxSizeInput.value = +(settings.max_attachment_size / (1024 * 1024)).toFixed(2);
+    allowedInput.value = settings.file_types_allowed.join(" ");
+    deniedInput.value = settings.file_types_denied.join(" ");
+  }
+  renderEncryptedAccounts();
+}
+
+function renderEncryptedAccounts() {
+  if (!skipSettings) return;
+  encryptedAccounts.querySelectorAll("label").forEach((l) => l.remove());
+  for (const [key, name] of accountNames) {
+    const box = Object.assign(document.createElement("input"), {
+      type: "checkbox",
+      checked: !!skipSettings.accounts?.[key]?.encrypted_mail,
+    });
+    box.addEventListener("change", () => saveSkipSettings(encryptedMailUpdate(key, box.checked)));
+    const label = document.createElement("label");
+    label.append(box, ` ${name} (${key})`);
+    encryptedAccounts.append(label);
+  }
+}
+
+async function saveSkipSettings(update) {
+  skipSettingsStatus.textContent = "Saving…";
+  try {
+    renderSkipSettings(await browser.runtime.sendMessage({ type: "update_skip_settings", update }));
+    skipSettingsStatus.textContent = "Saved.";
+  } catch (e) {
+    skipSettingsStatus.textContent = `Cannot save: ${e.message}`;
+    if (skipSettings) renderSkipSettings(skipSettings);
+  }
+}
+
+skipForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  let update;
+  try {
+    update = skipSettingsUpdate({ maxSizeMb: maxSizeInput.value, allowed: allowedInput.value, denied: deniedInput.value });
+  } catch (e) {
+    skipSettingsStatus.textContent = e.message;
+    return;
+  }
+  document.activeElement?.blur();
+  saveSkipSettings(update);
 });
 
 // The background page sends Status while Jobs are running.
@@ -271,12 +343,14 @@ async function loadAccounts() {
     for (const account of await browser.accounts.list(true)) {
       const key = accountKey(account);
       foldersByAccount.set(key, folderPaths(account));
+      accountNames.set(key, account.name);
       accountSelect.append(Object.assign(document.createElement("option"), { value: key, textContent: account.name }));
     }
   } catch (e) {
     console.warn("DocHound: cannot list accounts:", e);
   }
   suggestFolders();
+  renderEncryptedAccounts();
 }
 
 accountSelect.addEventListener("change", suggestFolders);

@@ -4,17 +4,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { badgeFor, createJobActions, createStatusPoller } from "../core/jobs.js";
+import { badgeFor, createJobActions, createStatusPoller, describeSkipped } from "../core/jobs.js";
 import { connectDaemon } from "../core/daemon-client.js";
 import { sha256Hex } from "../core/bytes.js";
 import { createMessageOpener } from "../core/open-message.js";
 import { fakeMailProfile, fakeNativePort } from "./fakes.js";
 
-const status = (jobs, { paused = false, recent_errors = [] } = {}) => ({
+const status = (jobs, { paused = false, recent_errors = [], skipped = {} } = {}) => ({
   result: "status",
   jobs: { queued: 0, extracting: 0, indexed: 0, failed: 0, ...jobs },
   paused,
   recent_errors,
+  skipped: { encrypted: 0, too_large: 0, excluded_file_type: 0, ...skipped },
 });
 
 // The badge.
@@ -36,6 +37,27 @@ test("a paused queue shows a pause sign and says so in the title", () => {
   const badge = badgeFor(status({ queued: 4 }, { paused: true }));
   assert.equal(badge.text, "‖4");
   assert.match(badge.title, /4 queued.*\(paused\)$/);
+});
+
+test("Skipped Sightings are counted by reason in the title, separate from the Job states", () => {
+  const badge = badgeFor(status({ indexed: 5 }, { skipped: { encrypted: 2, too_large: 1, excluded_file_type: 4 } }));
+  assert.equal(badge.text, "", "skips are not work to do or failures");
+  assert.equal(
+    badge.title,
+    "DocHound: 0 queued, 0 extracting, 5 indexed, 0 failed\nSkipped: 2 encrypted, 1 too large, 4 excluded file type",
+  );
+});
+
+test("the title leaves out Skipped Sightings when there are none, or the daemon is too old to count them", () => {
+  assert.doesNotMatch(badgeFor(status({ indexed: 5 })).title, /Skipped/);
+  const { skipped, ...old } = status({ indexed: 5 });
+  assert.doesNotMatch(badgeFor(old).title, /Skipped/);
+});
+
+test("skip counts are described with only the reasons that occur", () => {
+  assert.equal(describeSkipped({ encrypted: 0, too_large: 3, excluded_file_type: 1 }), "3 too large, 1 excluded file type");
+  assert.equal(describeSkipped({ encrypted: 0, too_large: 0, excluded_file_type: 0 }), "");
+  assert.equal(describeSkipped(undefined), "");
 });
 
 test("very large counts are shortened to fit the badge", () => {

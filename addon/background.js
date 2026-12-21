@@ -83,7 +83,7 @@ async function indexAndReport(what, action) {
   for (const f of total.failed) console.warn(`DocHound: ${f.filename}: ${f.error}`);
   console.info(
     `DocHound: ${what}: ${total.sightings} attachments in ${total.messages} messages, ` +
-      `${total.uploaded} sent for extraction, ${total.failed.length} could not be read`,
+      `${total.skipped} skipped, ${total.uploaded} sent for extraction, ${total.failed.length} could not be read`,
   );
   // The badge now follows the Jobs this queued.
   await statusPoller.kick();
@@ -159,6 +159,13 @@ browser.runtime.onMessage.addListener((message) => {
       return thenFollowJobs(
         getDaemon().request({ op: "update_settings", paused: message.paused, concurrency: message.concurrency }),
       );
+    case "update_skip_settings": {
+      // Only the skip settings and per-Account opt-ins are changed here.
+      const { max_attachment_size, file_types_allowed, file_types_denied, accounts } = message.update ?? {};
+      return getDaemon()
+        .request({ op: "update_settings", max_attachment_size, file_types_allowed, file_types_denied, accounts })
+        .then(() => getDaemon().request({ op: "get_settings" }));
+    }
     case "retry_job":
       return thenFollowJobs(jobActions.resend(message.target, { forceOcr: false }));
     case "reextract":

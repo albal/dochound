@@ -102,3 +102,38 @@ function isEncryptedPart(part) {
   const smimeType = /smime-type\s*=\s*"?([\w-]+)/i.exec(header)?.[1]?.toLowerCase();
   return smimeType !== "signed-data" && smimeType !== "certs-only";
 }
+
+const MiB = 1024 * 1024;
+
+/**
+ * The Settings update for the skip settings form, from its field values
+ * (strings): the size limit in MB, and allowed and denied file types as
+ * extensions separated by commas or spaces. Throws an Error naming the
+ * field that is wrong.
+ */
+export function skipSettingsUpdate({ maxSizeMb, allowed, denied }) {
+  const mb = Number(String(maxSizeMb).trim());
+  if (!String(maxSizeMb).trim() || !Number.isFinite(mb) || mb <= 0) {
+    throw new Error("The size limit must be a number of MB above 0");
+  }
+  return {
+    max_attachment_size: Math.max(1, Math.round(mb * MiB)),
+    file_types_allowed: typeList(allowed),
+    file_types_denied: typeList(denied),
+  };
+}
+
+function typeList(text) {
+  const types = [];
+  for (const word of String(text ?? "").split(/[\s,]+/).filter(Boolean)) {
+    const type = canonicalType(word);
+    if (!/^[a-z0-9]{1,16}$/.test(type)) throw new Error(`"${word}" is not a file extension, such as pdf`);
+    if (!types.includes(type)) types.push(type);
+  }
+  return types;
+}
+
+/** The Settings update that opts one Account in to (or out of) encrypted mail. */
+export function encryptedMailUpdate(accountKey, on) {
+  return { accounts: { [accountKey]: { encrypted_mail: on } } };
+}

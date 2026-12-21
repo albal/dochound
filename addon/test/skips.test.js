@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { encryptedPart, fileTypeOf, skipReason } from "../core/skips.js";
+import { encryptedMailUpdate, encryptedPart, fileTypeOf, skipReason, skipSettingsUpdate } from "../core/skips.js";
 import { DEFAULT_SETTINGS } from "./fakes.js";
 
 const WORK = "al@example.com/imap";
@@ -66,4 +66,27 @@ test("a message is encrypted when Thunderbird skipped decrypting it, and signed-
   );
   // No encrypted part found, but Thunderbird says it skipped one.
   assert.equal(encryptedPart({ partName: "", contentType: "message/rfc822", decryptionStatus: "skipped", parts: [] }).partName, "1");
+});
+
+// The settings form in the search tab.
+
+test("the skip settings form becomes a Settings update: MB to bytes, lists of extensions", () => {
+  assert.deepEqual(skipSettingsUpdate({ maxSizeMb: "25", allowed: "", denied: " .TIF, jpeg  png" }), {
+    max_attachment_size: 25 * 1024 * 1024,
+    file_types_allowed: [],
+    file_types_denied: ["tiff", "jpg", "png"],
+  });
+  assert.equal(skipSettingsUpdate({ maxSizeMb: "0.5", allowed: "pdf", denied: "" }).max_attachment_size, 512 * 1024);
+});
+
+test("the skip settings form refuses a size that is not positive and types that are not extensions", () => {
+  assert.throws(() => skipSettingsUpdate({ maxSizeMb: "0", allowed: "", denied: "" }), /size/);
+  assert.throws(() => skipSettingsUpdate({ maxSizeMb: "abc", allowed: "", denied: "" }), /size/);
+  assert.throws(() => skipSettingsUpdate({ maxSizeMb: "5", allowed: "*.pdf", denied: "" }), /\*\.pdf/);
+});
+
+test("opting one Account in to encrypted mail changes only that Account", () => {
+  assert.deepEqual(encryptedMailUpdate("al@example.com/imap", true), {
+    accounts: { "al@example.com/imap": { encrypted_mail: true } },
+  });
 });
