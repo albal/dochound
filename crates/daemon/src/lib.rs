@@ -11,7 +11,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
-use dochound_protocol::{ErrorCode, JobState, RecordSighting, Reply, Request, UploadBlob};
+use dochound_protocol::{
+    ErrorCode, JobState, RecordSighting, Reply, Request, Settings, SettingsUpdate, UploadBlob,
+};
 use sha2::{Digest, Sha256};
 
 pub mod extract;
@@ -23,6 +25,7 @@ use index::Index;
 
 pub struct Daemon {
     index: Mutex<Index>,
+    settings: Mutex<Settings>,
     staging_dir: PathBuf,
     extractor: Box<dyn Extractor>,
 }
@@ -37,8 +40,13 @@ impl Daemon {
         create_private_dir(&paths.data_dir)?;
         create_private_dir(&paths.staging_dir)?;
         let index = Index::open(&paths.data_dir.join("index.sqlite3")).map_err(io::Error::other)?;
+        let settings = match index.settings_json().map_err(io::Error::other)? {
+            Some(json) => serde_json::from_str(&json).map_err(io::Error::other)?,
+            None => Settings::default(),
+        };
         Ok(Daemon {
             index: Mutex::new(index),
+            settings: Mutex::new(settings),
             staging_dir: paths.staging_dir.clone(),
             extractor,
         })
@@ -53,12 +61,58 @@ impl Daemon {
                 .text_search(&q.query, q.offset, q.limit.clamp(1, 100))
                 .map(|(results, has_more)| Reply::SearchResults { results, has_more })
                 .map_err(internal),
+            Request::GetSettings => Ok(Reply::Settings(self.settings().clone())),
+            Request::UpdateSettings(u) => self.update_settings(u),
         };
         result.unwrap_or_else(|e| e)
     }
 
     fn index(&self) -> std::sync::MutexGuard<'_, Index> {
         self.index.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn settings(&self) -> std::sync::MutexGuard<'_, Settings> {
+        self.settings.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn update_settings(&self, u: SettingsUpdate) -> Result<Reply, Reply> {
+        let mut settings = self.settings();
+        let mut next = settings.clone();
+        if let Some(languages) = u.ocr_languages {
+            check_languages(&languages)?;
+            next.ocr_languages = languages;
+        }
+        if let Some(threshold) = u.text_density_threshold {
+            next.text_density_threshold = threshold;
+        }
+        if let Some(secs) = u.job_timeout_secs {
+            if secs == 0 {
+                return Err(Reply::error(ErrorCode::BadRequest, "job_timeout_secs must be at least 1"));
+            }
+            next.job_timeout_secs = secs;
+        }
+        if let Some(cap) = u.ocr_page_cap {
+            if cap == 0 {
+                return Err(Reply::error(ErrorCode::BadRequest, "ocr_page_cap must be at least 1"));
+            }
+            next.ocr_page_cap = cap;
+        }
+        let json = serde_json::to_string(&next).map_err(internal)?;
+        self.index().save_settings_json(&json).map_err(internal)?;
+        *settings = next.clone();
+        Ok(Reply::Settings(next))
+    }
+
+    /// How the next Job should extract, from the current settings.
+    fn extract_options(&self) -> ExtractOptions {
+        let s = self.settings();
+        ExtractOptions {
+            languages: s.ocr_languages.clone(),
+            density_threshold: s.text_density_threshold,
+            timeout: std::time::Duration::from_secs(s.job_timeout_secs),
+            page_cap: s.ocr_page_cap,
+            force_ocr: false,
+        }
     }
 
     fn record_sighting(&self, s: &RecordSighting) -> Result<Reply, Reply> {
@@ -104,7 +158,7 @@ impl Daemon {
             index.set_job_state(&u.hash, JobState::Extracting).map_err(internal)?;
         }
 
-        let outcome = self.extractor.extract(&staged.0, &u.mime, &ExtractOptions::default());
+        let outcome = self.extractor.extract(&staged.0, &u.mime, &self.extract_options());
         let mut index = self.index();
         match outcome {
             Ok(x) => {
@@ -145,6 +199,23 @@ impl Drop for StagedFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+/// Language codes become tesseract arguments, so only plain names pass:
+/// `eng`, `chi_sim`, `deu_latf`. They are joined with `+` for the tools.
+fn check_languages(languages: &[String]) -> Result<(), Reply> {
+    let plain = |l: &String| {
+        !l.is_empty()
+            && l.len() <= 32
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    if languages.is_empty() || !languages.iter().all(plain) {
+        return Err(Reply::error(
+            ErrorCode::BadRequest,
+            "ocr_languages must be one or more tesseract language codes, such as eng or chi_sim",
+        ));
+    }
+    Ok(())
 }
 
 fn check_hash_format(hash: &str) -> Result<(), Reply> {

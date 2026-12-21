@@ -323,10 +323,16 @@ fn read_lossy(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// An error for a tool that exited unsuccessfully, with its last stderr lines.
+/// An error for a tool that exited unsuccessfully, with the gist of its
+/// stderr: the first lines usually say what's wrong, the last lines of a
+/// traceback say where.
 fn failure(tool: &str, run: &Run, hint: &str) -> String {
-    let lines: Vec<&str> = run.stderr.lines().filter(|l| !l.trim().is_empty()).collect();
-    let tail = lines[lines.len().saturating_sub(3)..].join(" / ");
+    let lines: Vec<&str> = run.stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let tail = if lines.len() <= 6 {
+        lines.join(" / ")
+    } else {
+        format!("{} / … / {}", lines[..3].join(" / "), lines[lines.len() - 3..].join(" / "))
+    };
     let mut msg = format!("{tool} failed ({})", run.status);
     if !hint.is_empty() {
         msg += &format!(": {hint}");
