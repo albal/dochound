@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
+use dochound_daemon::extract::{ExtractError, ExtractOptions, Extraction, Extractor};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
@@ -31,7 +31,7 @@ impl Echo {
 }
 
 impl Extractor for Echo {
-    fn extract(&self, file: &Path, _mime: &str, _opts: &ExtractOptions) -> Result<Extraction, String> {
+    fn extract(&self, file: &Path, _mime: &str, _opts: &ExtractOptions) -> Result<Extraction, ExtractError> {
         let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
         let (held, wake) = &*self.hold;
         let mut held = held.lock().unwrap();

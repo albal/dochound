@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor, Pipeline};
+use dochound_daemon::extract::{ExtractError, ExtractOptions, Extraction, Extractor, Pipeline};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
@@ -60,16 +60,25 @@ impl Harness {
     }
 
     fn upload(&mut self, bytes: &[u8]) -> (Reply, String) {
+        self.upload_as(bytes, "application/pdf")
+    }
+
+    /// Uploads `bytes` as the add-on would for an Attachment of type `mime`.
+    fn upload_as(&mut self, bytes: &[u8], mime: &str) -> (Reply, String) {
         let staging = self.stage(bytes);
-        let reply = self.upload_staged(&sha256(bytes), &staging);
+        let reply = self.upload_staged_as(&sha256(bytes), &staging, mime);
         (reply, staging)
     }
 
     /// Uploads staged bytes and waits for the Job queue to settle.
     fn upload_staged(&self, hash: &str, staging: &str) -> Reply {
+        self.upload_staged_as(hash, staging, "application/pdf")
+    }
+
+    fn upload_staged_as(&self, hash: &str, staging: &str, mime: &str) -> Reply {
         let reply = self.daemon.handle(Request::UploadBlob(UploadBlob {
             hash: hash.to_string(),
-            mime: "application/pdf".into(),
+            mime: mime.into(),
             staging: staging.to_string(),
             force_ocr: false,
             embed_only: false,
@@ -118,7 +127,7 @@ impl Extractor for Counting {
         file: &Path,
         mime: &str,
         opts: &ExtractOptions,
-    ) -> Result<Extraction, String> {
+    ) -> Result<Extraction, ExtractError> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         self.inner.extract(file, mime, opts)
     }
@@ -316,14 +325,36 @@ fn uploading_a_known_blob_again_is_harmless() {
 }
 
 #[test]
-fn a_file_with_no_extractor_fails_its_job_with_an_error() {
+fn a_file_that_is_not_a_pdf_or_image_fails_its_job_permanently() {
     let mut h = Harness::new();
-    let bytes = b"just some plain text, not a PDF";
-    h.record(sighting(&sha256(bytes), "notes.txt"));
-    assert_eq!(h.upload(bytes).0, QUEUED);
-    match h.check(&sha256(bytes)) {
-        Reply::BlobChecked { known: true, job: Some(JobState::Failed), error: Some(e) } => {
-            assert!(e.contains("no extractor"), "{e}")
+    let bytes = b"MZ\x90\x00 a program renamed to scaler5.jpg";
+    h.record(sighting(&sha256(bytes), "scaler5.jpg"));
+    assert_eq!(h.upload_as(bytes, "image/jpeg").0, QUEUED);
+    assert_eq!(
+        h.check(&sha256(bytes)),
+        Reply::BlobChecked {
+            known: true,
+            job: Some(JobState::Failed),
+            error: Some("not a PDF or image: its bytes are neither, whatever its name or type (image/jpeg) says".into())
+        }
+    );
+    match h.daemon.handle(Request::Status) {
+        Reply::Status { jobs, recent_errors, .. } => {
+            assert_eq!((jobs.failed, jobs.failed_permanently), (1, 1));
+            assert!(recent_errors[0].permanent);
+        }
+        other => panic!("expected status, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_empty_attachment_fails_its_job_permanently() {
+    let mut h = Harness::new();
+    h.record(sighting(&sha256(b""), "Image_kvotx0qpkkm.png"));
+    h.upload_as(b"", "image/png");
+    match h.check(&sha256(b"")) {
+        Reply::BlobChecked { job: Some(JobState::Failed), error: Some(e), .. } => {
+            assert_eq!(e, "the attachment is empty")
         }
         other => panic!("expected a failed Job, got {other:?}"),
     }
@@ -356,7 +387,7 @@ fn a_blob_whose_job_failed_is_known_so_a_re_index_does_not_send_it_again() {
         Reply::BlobChecked {
             known: true,
             job: Some(JobState::Failed),
-            error: Some("no extractor for this file type (application/pdf)".into())
+            error: Some("not a PDF or image: its bytes are neither, whatever its name or type (application/pdf) says".into())
         }
     );
 }

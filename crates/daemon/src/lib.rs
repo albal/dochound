@@ -29,7 +29,7 @@ pub mod index;
 pub mod server;
 pub mod visual;
 
-use extract::{ExtractOptions, Extraction, Extractor, Pipeline};
+use extract::{ExtractError, ExtractOptions, Extraction, Extractor, Pipeline};
 use index::{EmbedJob, Index, Page, QueuedJob, Removed};
 use visual::{Embedder, Health, NoEmbedder, Target};
 
@@ -636,14 +636,14 @@ impl Inner {
                 let outcome = self
                     .extractor
                     .extract(&staged.0, &job.mime, &opts)
-                    .and_then(|extraction| self.store_text(&job.hash, &extraction));
+                    .and_then(|extraction| self.store_text(&job.hash, &extraction).map_err(ExtractError::from));
                 (outcome, self.embed_staged(&job.hash, &staged.0))
             }
-            None => (Err("the Attachment's bytes were lost before its Job ran; retry it".to_string()), None),
+            None => (Err(ExtractError::from("the Attachment's bytes were lost before its Job ran; retry it")), None),
         };
         self.end_work(&job.hash, embedding, |index| match &outcome {
             Ok(()) => index.mark_indexed(&job.hash, now_ms()),
-            Err(error) => index.fail_job(&job.hash, error, now_ms()),
+            Err(error) => index.fail_job(&job.hash, &error.message, error.permanent, now_ms()),
         });
     }
 

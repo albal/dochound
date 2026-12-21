@@ -40,6 +40,14 @@ test("with nothing to do the badge is empty, or warns when Jobs have failed", ()
   assert.match(failed.title, /1 failed/);
 });
 
+test("Jobs that failed permanently are counted in the title but don't raise the badge's '!'", () => {
+  const unreadable = badgeFor(status({ indexed: 5, failed: 2, failed_permanently: 2 }));
+  assert.equal(unreadable.text, "", "nothing a retry could fix");
+  assert.equal(unreadable.title, "DocHound: 0 queued, 0 extracting, 5 indexed, 2 failed (2 can't be read)");
+  assert.equal(badgeFor(status({ indexed: 5, failed: 3, failed_permanently: 2 })).text, "!", "one could be retried");
+  assert.equal(badgeFor(status({ indexed: 5, failed: 1 })).text, "!", "an older daemon reports no permanent count");
+});
+
 test("a paused queue shows a pause sign and says so in the title", () => {
   const badge = badgeFor(status({ queued: 4 }, { paused: true }));
   assert.equal(badge.text, "‖4");

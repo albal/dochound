@@ -758,6 +758,11 @@ pub struct JobCounts {
     pub extracting: u32,
     pub indexed: u32,
     pub failed: u32,
+    /// How many of the `failed` Jobs can never succeed: the Attachment is
+    /// not a PDF or image, is empty, or is a password-protected or damaged
+    /// PDF or image. Retrying them is pointless.
+    #[serde(default)]
+    pub failed_permanently: u32,
 }
 
 /// A failed Job as Status reports it.
@@ -772,6 +777,9 @@ pub struct JobError {
     /// The newest Sighting that still has a Location: where the add-on can
     /// fetch the Attachment again to retry the Job. `None` if there is none.
     pub sighting: Option<SightingSummary>,
+    /// No retry can fix this failure: the same bytes will always fail.
+    #[serde(default)]
+    pub permanent: bool,
 }
 
 /// The state of a Blob's Job.

@@ -20,6 +20,7 @@ const SCREENSHOT_PNG: &[u8] = include_bytes!("../../../testdata/screenshot.png")
 const SCREENSHOT_JPEG: &[u8] = include_bytes!("../../../testdata/screenshot.jpg");
 const NATIVE_TEXT_PDF: &[u8] = include_bytes!("../../../testdata/native-text.pdf");
 const BROKEN_PDF: &[u8] = include_bytes!("../../../testdata/broken.pdf");
+const PASSWORD_PDF: &[u8] = include_bytes!("../../../testdata/password.pdf");
 const OVERSIZED_SCAN: &[u8] = include_bytes!("../../../testdata/oversized-scan.pdf");
 
 struct Harness {
@@ -158,12 +159,73 @@ fn failed(reply: Reply) -> String {
     }
 }
 
+/// The newest failed Job's error and whether it failed permanently, and
+/// how many Jobs failed and failed permanently, from Status.
+fn last_failure(h: &Harness) -> (String, bool, u32, u32) {
+    match h.daemon.handle(Request::Status) {
+        Reply::Status { jobs, recent_errors, .. } => {
+            let newest = &recent_errors[0];
+            (newest.error.clone(), newest.permanent, jobs.failed, jobs.failed_permanently)
+        }
+        other => panic!("expected status, got {other:?}"),
+    }
+}
+
 #[test]
-fn a_broken_pdf_fails_its_job_with_an_error() {
+fn a_broken_pdf_fails_its_job_permanently() {
     let mut h = Harness::new();
     let error = failed(h.index(BROKEN_PDF, "scan.pdf", "application/pdf"));
     assert!(error.contains("damaged or not a PDF"), "{error}");
     assert!(h.search("scan").is_empty(), "a failed Blob has no text to find");
+    let (_, permanent, failed, failed_permanently) = last_failure(&h);
+    assert!(permanent, "the same bytes will never open");
+    assert_eq!((failed, failed_permanently), (1, 1));
+}
+
+#[test]
+fn a_password_protected_pdf_fails_permanently_saying_so() {
+    let mut h = Harness::new();
+    assert_eq!(failed(h.index(PASSWORD_PDF, "statement.pdf", "application/pdf")), "the PDF is password-protected");
+    assert!(last_failure(&h).1);
+}
+
+#[test]
+fn an_image_that_cannot_be_decoded_fails_permanently() {
+    let mut h = Harness::new();
+    let truncated = &SCREENSHOT_JPEG[..SCREENSHOT_JPEG.len() / 3];
+    let error = failed(h.index(truncated, "photo.jpg", "image/jpeg"));
+    assert!(error.starts_with("tesseract failed") && error.contains("the image is damaged"), "{error}");
+    assert!(last_failure(&h).1);
+}
+
+/// What a Java program that serialised a PDF's bytes as a `byte[]` sends:
+/// 27 bytes of serialisation header before the PDF.
+fn java_wrapped(pdf: &[u8]) -> Vec<u8> {
+    let mut bytes = b"\xac\xed\x00\x05ur\x00\x02[B\xac\xf3\x17\xf8\x06\x08T\xe0\x02\x00\x00xp".to_vec();
+    bytes.extend_from_slice(&(pdf.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(pdf);
+    bytes
+}
+
+#[test]
+fn a_pdf_whose_header_comes_after_some_junk_is_read() {
+    let mut h = Harness::new();
+    assert_eq!(h.index(&java_wrapped(NATIVE_TEXT_PDF), "Mandate.pdf", "application/pdf"), INDEXED);
+    assert_eq!(h.search("parking")[0].method.as_deref(), Some("pdftotext"));
+
+    assert_eq!(h.index(&java_wrapped(SCANNED_PDF), "scan.pdf", "application/pdf"), INDEXED);
+    let results = h.search("boiler");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].method.as_deref(), Some("ocrmypdf"), "ocrmypdf reads the copy from the header on");
+}
+
+#[test]
+fn a_pdf_header_further_in_than_1024_bytes_is_not_looked_for() {
+    let mut h = Harness::new();
+    let mut bytes = vec![b' '; 1024];
+    bytes.extend_from_slice(NATIVE_TEXT_PDF);
+    let error = failed(h.index(&bytes, "late.pdf", "application/pdf"));
+    assert!(error.starts_with("not a PDF or image"), "{error}");
 }
 
 /// A directory of links to the real OCR tools, leaving out `missing`.
@@ -195,6 +257,7 @@ fn a_missing_ocr_tool_fails_the_job_with_an_error_naming_it() {
         let mut h = Harness::with_tools(tools.path());
         let error = failed(h.index(sample, "scan", mime));
         assert!(error.contains(&format!("{tool} is not installed")), "{tool}: {error}");
+        assert!(!last_failure(&h).1, "{tool}: installing it fixes the Job, so it can be retried");
     }
 }
 

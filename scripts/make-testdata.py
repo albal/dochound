@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Regenerates the OCR sample files in testdata/.
 
-Needs only the Python standard library and poppler's `pdftoppm`. Each sample
-is text typeset into a PDF, rasterised, and (for the PDFs) wrapped back into
-a PDF that holds nothing but the picture, so only OCR can read it.
+Needs the Python standard library, poppler's `pdftoppm`, and pikepdf (which
+comes with ocrmypdf) for password.pdf. Each OCR sample is text typeset into a
+PDF, rasterised, and (for the PDFs) wrapped back into a PDF that holds nothing
+but the picture, so only OCR can read it.
 
     scripts/make-testdata.py            # writes into testdata/
 """
@@ -118,6 +119,18 @@ def scanned_pdf(pgm, dpi, pages):
     return pdf(objects)
 
 
+def password_pdf(source):
+    """`source` encrypted so that it opens only with the password "secret"."""
+    import io
+
+    import pikepdf
+
+    out = io.BytesIO()
+    with pikepdf.open(source) as pdf_file:
+        pdf_file.save(out, encryption=pikepdf.Encryption(user="secret", owner="owner", R=6))
+    return out.getvalue()
+
+
 def write(name, data):
     with open(os.path.join(OUT, name), "wb") as f:
         f.write(data)
@@ -151,6 +164,7 @@ def main():
         write("oversized-scan.pdf", scanned_pdf(rasterise(letter, "pgm", 200, tmp), 200, 40))
     # Starts like a PDF, but nothing after the header is one.
     write("broken.pdf", b"%PDF-1.7\n" + bytes((i * 37 + 11) % 256 for i in range(2048)))
+    write("password.pdf", password_pdf(os.path.join(OUT, "native-text.pdf")))
     return 0
 
 

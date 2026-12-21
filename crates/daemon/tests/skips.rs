@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
+use dochound_daemon::extract::{ExtractError, ExtractOptions, Extraction, Extractor};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 struct Echo;
 
 impl Extractor for Echo {
-    fn extract(&self, file: &Path, _mime: &str, _opts: &ExtractOptions) -> Result<Extraction, String> {
+    fn extract(&self, file: &Path, _mime: &str, _opts: &ExtractOptions) -> Result<Extraction, ExtractError> {
         let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
         Ok(Extraction { text, method: "fake".into(), language: None })
     }

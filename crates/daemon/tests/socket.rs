@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
-use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
+use dochound_daemon::extract::{ExtractError, ExtractOptions, Extraction, Extractor};
 use dochound_daemon::server::Server;
 use dochound_daemon::Daemon;
 use dochound_protocol::framing::{read_message, write_json, write_message};
@@ -67,7 +67,7 @@ fn a_second_daemon_cannot_take_over_the_socket() {
 struct Slow(Arc<AtomicBool>);
 
 impl Extractor for Slow {
-    fn extract(&self, _file: &Path, _mime: &str, _opts: &ExtractOptions) -> Result<Extraction, String> {
+    fn extract(&self, _file: &Path, _mime: &str, _opts: &ExtractOptions) -> Result<Extraction, ExtractError> {
         while !self.0.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(5));
         }

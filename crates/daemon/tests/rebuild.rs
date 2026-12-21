@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
+use dochound_daemon::extract::{ExtractError, ExtractOptions, Extraction, Extractor};
 use dochound_daemon::visual::{Embedder, Target};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
@@ -105,7 +105,7 @@ impl Embedder for FakeImmich {
 struct LoggingExtractor(Shared);
 
 impl Extractor for LoggingExtractor {
-    fn extract(&self, file: &Path, _mime: &str, _opts: &ExtractOptions) -> Result<Extraction, String> {
+    fn extract(&self, file: &Path, _mime: &str, _opts: &ExtractOptions) -> Result<Extraction, ExtractError> {
         let text = label_of(&fs::read(file).map_err(|e| e.to_string())?);
         self.0 .0.lock().unwrap().log.push(format!("extract {text}"));
         Ok(Extraction { text, method: "fake".into(), language: None })
