@@ -38,3 +38,7 @@ mark { background: #ffe08a; color: inherit; }
 #max-size { width: 6em; }
 .hint { color: GrayText; font-size: .9em; margin: .25rem 0; }
 #encrypted-accounts label, #new-mail-accounts label { display: block; }
+#host-help { border: 2px solid #c5221f; border-radius: 6px; padding: .5rem 1rem; margin: 0 0 1rem; }
+#host-help h2 { font-size: 1.05rem; margin: .25rem 0; color: #c5221f; }
+#host-steps li { margin: .4rem 0; }
+#host-steps code { display: block; margin-top: .2rem; padding: .2rem .4rem; background: #f1f3f4; border-radius: 4px; user-select: all; white-space: pre-wrap; }

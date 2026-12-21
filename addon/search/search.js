@@ -1,6 +1,7 @@
 // The DocHound search tab: runs Text Search or Visual Search and opens the
 // matching message.
 
+import { hostProblemLabel } from "../core/host-help.js";
 import { accountKey } from "../core/indexer.js";
 import { describeSkipped, ocrLanguagesText, ocrLanguagesUpdate } from "../core/jobs.js";
 import { newMailUpdate } from "../core/new-mail.js";
@@ -237,6 +238,7 @@ async function refreshStatus() {
   } catch (e) {
     jobCounts.textContent = `Cannot reach the DocHound daemon: ${e.message}`;
   }
+  refreshHost();
 }
 
 async function updateJobSettings(change) {
@@ -358,11 +360,68 @@ function renderIndexing(state) {
   indexingProgress.classList.toggle("stopped", Boolean(!state.current && state.last?.error));
 }
 
-// The background page sends Status while Jobs are running, and indexing
-// progress while a run walks a folder.
+/** Opens a web page in the user's browser, not in a Thunderbird tab. */
+function openInBrowser(event) {
+  event.preventDefault();
+  browser.windows.openDefaultBrowser(event.currentTarget.href);
+}
+
+/** A link that opens in the user's browser. */
+function webLink(url, text) {
+  const link = document.createElement("a");
+  link.href = url;
+  link.textContent = text;
+  link.addEventListener("click", openInBrowser);
+  return link;
+}
+
+const hostHelp = document.getElementById("host-help");
+document.getElementById("host-page").addEventListener("click", openInBrowser);
+
+/**
+ * When the native host cannot be reached: why, and the downloads and
+ * commands that install it on this system.
+ */
+function renderHost({ problem, help }) {
+  hostHelp.hidden = !problem;
+  if (!problem) return;
+  document.getElementById("host-problem").textContent = hostProblemLabel(problem);
+  const reason = document.getElementById("host-reason");
+  reason.hidden = help.supported;
+  reason.textContent = help.reason ?? "";
+  const steps = help.supported && problem.missing ? help.steps : [];
+  document.getElementById("host-steps").replaceChildren(
+    ...steps.map((step) => {
+      const item = document.createElement("li");
+      item.append(step.label);
+      if (step.url) item.append(": ", webLink(step.url, step.file));
+      if (step.command) {
+        const code = document.createElement("code");
+        code.textContent = step.command;
+        item.append(code);
+      }
+      return item;
+    }),
+  );
+  const page = document.getElementById("host-page");
+  page.href = help.page;
+  page.textContent = help.page;
+}
+
+function refreshHost() {
+  browser.runtime
+    .sendMessage({ type: "host" })
+    .then(renderHost)
+    .catch((e) => console.warn("DocHound: cannot read the native host's state:", e.message));
+}
+
+// The background page sends Status while Jobs are running, indexing
+// progress while a run walks a folder, and whether the native host can be
+// reached when that changes.
 browser.runtime.onMessage.addListener((message) => {
   if (message?.type === "status") renderStatus(message.status);
   if (message?.type === "indexing") renderIndexing(message.state);
+  if (message?.type === "host") renderHost(message);
 });
 
 refreshStatus();

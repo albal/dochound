@@ -53,3 +53,18 @@ test("the files nfpm.yaml packages from the repository exist", () => {
   }
   assert.ok(fs.existsSync(path.join(repo, /postinstall: (\S+)/.exec(nfpm)[1])));
 });
+
+test("the .deb puts the add-on, named by its ID, in Thunderbird's extensions folder", () => {
+  const addon = contents().filter((e) => e.dst?.includes("/extensions/"));
+  assert.deepEqual(addon, [
+    {
+      src: `target/packaging/${ADDON_ID}.xpi`,
+      dst: `/usr/lib/thunderbird/extensions/${ADDON_ID}.xpi`,
+      packager: "deb",
+    },
+  ]);
+  // build-packages.sh makes that file from the add-on before nFPM runs.
+  const build = fs.readFileSync(path.join(LINUX, "build-packages.sh"), "utf8");
+  assert.ok(build.includes(`mv "$XPI" target/packaging/${ADDON_ID}.xpi`));
+  assert.ok(build.indexOf("make-xpi.sh") < build.indexOf("nfpm package"));
+});
