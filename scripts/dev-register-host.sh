@@ -5,8 +5,9 @@
 #   scripts/dev-register-host.sh              build the workspace and register
 #   scripts/dev-register-host.sh --unregister remove the registration
 #
-# Works with a .deb/.rpm/tarball Thunderbird. Snap and Flatpak builds reach
-# native hosts through a desktop portal and are handled by packaging (#13).
+# A .deb/.rpm/tarball Thunderbird reads the manifest directly; Snap
+# Thunderbird reads it through the WebExtensions desktop portal. For Flatpak
+# Thunderbird also run: packaging/linux/dochound-setup flatpak-enable
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
