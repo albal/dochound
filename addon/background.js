@@ -7,6 +7,7 @@ import { createIndexer } from "./core/indexer.js";
 import { badgeFor, createJobActions, createStatusPoller } from "./core/jobs.js";
 import { createNewMailWatcher } from "./core/new-mail.js";
 import { createMessageOpener } from "./core/open-message.js";
+import { createProgressTracker, progressBadge, progressLabel } from "./core/progress.js";
 import { createEmbeddingRebuilder } from "./core/rebuild.js";
 
 const NATIVE_HOST = "dochound";
@@ -33,15 +34,46 @@ const indexer = createIndexer({
 });
 
 
-/** Shows Status on the toolbar badge and passes it to any open search tab. */
-async function showStatus(status) {
-  const { text, title } = badgeFor(status);
-  await browser.action.setBadgeText({ text });
-  await browser.action.setTitle({ title });
-  await browser.action.setBadgeBackgroundColor({ color: text === "!" ? "#c5221f" : "#3367d6" });
-  browser.runtime.sendMessage({ type: "status", status }).catch(() => {
+/** The last Status the daemon sent, for the badge's title. */
+let lastStatus = null;
+
+/** Passes a message to any open search tab. */
+function tellSearchTab(message) {
+  browser.runtime.sendMessage(message).catch(() => {
     // No search tab is open.
   });
+}
+
+// How far the indexing run has got, on the badge and in the search tab.
+const progress = createProgressTracker({
+  onChange: (state) => {
+    renderBadge().catch((e) => console.warn("DocHound: badge:", e));
+    tellSearchTab({ type: "indexing", state });
+  },
+});
+
+/**
+ * The toolbar badge: while a run walks a folder, how far it has got;
+ * otherwise the Jobs still to do, or "!" for failed Jobs or a run that
+ * stopped. The title has the run's line above the Job counts.
+ */
+async function renderBadge() {
+  const state = progress.state();
+  const jobs = lastStatus ? badgeFor(lastStatus) : { text: "", title: "DocHound" };
+  let text = jobs.text;
+  if (state.current) text = progressBadge(state.current);
+  else if (state.last?.error && !text) text = "!";
+  const line = progressLabel(state);
+  await browser.action.setBadgeText({ text });
+  await browser.action.setTitle({ title: line ? `DocHound: ${line}\n${jobs.title}` : jobs.title });
+  await browser.action.setBadgeBackgroundColor({ color: text === "!" ? "#c5221f" : "#3367d6" });
+}
+
+/** Shows Status on the toolbar badge and passes it to any open search tab. */
+async function showStatus(status) {
+  lastStatus = status;
+  await renderBadge();
+  tellSearchTab({ type: "status", status });
 }
 
 const statusPoller = createStatusPoller({
@@ -96,26 +128,41 @@ function rebuildIfNeeded(status) {
 }
 
 /**
- * Runs one indexing action and reports it on the toolbar button. Runs one
- * at a time, so a second click waits rather than interleaving uploads.
+ * Runs one indexing action and reports its progress on the toolbar button
+ * and in the search tab. Runs one at a time, so a second click waits rather
+ * than interleaving uploads. `action(onProgress)` gets the indexer's
+ * progress callback; `messageCount`, a number or a promise of one, is how
+ * many messages the run will walk, when known.
  */
 let running = Promise.resolve();
-function runIndexing(what, action) {
-  running = running.then(() => indexAndReport(what, action));
+function runIndexing(what, action, messageCount = null) {
+  progress.queued();
+  running = running.then(async () => indexAndReport(what, action, await messageCount));
   return running;
 }
 
-async function indexAndReport(what, action) {
-  await browser.action.setBadgeText({ text: "…" });
+/** How many messages a folder holds, or null if Thunderbird won't say. */
+async function messageCountOf(folder) {
+  try {
+    const info = await browser.folders.getFolderInfo(folder.id);
+    return info.totalMessageCount ?? null;
+  } catch (e) {
+    console.warn(`DocHound: cannot count the messages in ${folder.name ?? folder.path}:`, e.message);
+    return null;
+  }
+}
+
+async function indexAndReport(what, action, messageCount) {
+  progress.start(what, messageCount);
   let total;
   try {
-    total = await action();
+    total = await action((totals) => progress.update(totals));
   } catch (e) {
     console.error(`DocHound: indexing ${what} stopped:`, e);
-    await browser.action.setBadgeText({ text: "!" });
-    await browser.action.setTitle({ title: `DocHound: indexing ${what} stopped: ${e.message}` });
+    progress.finish({ error: e.message });
     return;
   }
+  progress.finish({ totals: total });
   for (const f of total.failed) console.warn(`DocHound: ${f.filename}: ${f.error}`);
   console.info(
     `DocHound: ${what}: ${total.sightings} attachments in ${total.messages} messages, ` +
@@ -162,11 +209,15 @@ function isRealFolder(folder) {
 
 browser.menus.onClicked.addListener((info) => {
   if (info.menuItemId === MENU_INDEX && info.selectedMessages) {
-    runIndexing("selected messages", () => indexer.indexList(info.selectedMessages));
+    runIndexing("selected messages", (onProgress) => indexer.indexList(info.selectedMessages, { onProgress }));
   }
   if (info.menuItemId === MENU_INDEX_FOLDER) {
     for (const folder of (info.selectedFolders ?? []).filter(isRealFolder)) {
-      runIndexing(folder.name ?? folder.path, () => indexer.indexFolder(folder));
+      runIndexing(
+        folder.name ?? folder.path,
+        (onProgress) => indexer.indexFolder(folder, { onProgress }),
+        messageCountOf(folder),
+      );
     }
   }
 });
@@ -258,6 +309,8 @@ browser.runtime.onMessage.addListener((message) => {
         offset: message.offset ?? 1,
         limit: message.limit ?? 20,
       });
+    case "indexing_progress":
+      return Promise.resolve(progress.state());
     case "status":
       return getDaemon().request({ op: "status" }).then((status) => {
         if (status.jobs.queued || status.jobs.extracting) statusPoller.kick();
