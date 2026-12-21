@@ -504,3 +504,27 @@ fn an_empty_description_is_a_bad_request() {
     let h = Harness::enabled();
     assert_error(h.visual_search_with("  ", SearchFilters::default()), ErrorCode::BadRequest);
 }
+
+#[test]
+fn the_add_ons_json_for_visual_search_and_immich_settings_is_understood() {
+    let mut h = Harness::new();
+    let update: Request = serde_json::from_str(
+        r#"{"op":"update_settings","immich":{"enabled":true,"endpoint":"http://127.0.0.1:3003","model":"ViT-B-16-SigLIP2__webli"}}"#,
+    )
+    .unwrap();
+    h.request(update);
+    h.index_image("cat", "Al <al@example.com>");
+    h.settle();
+
+    let search: Request = serde_json::from_str(r#"{"op":"visual_search","description":"cat","filters":{},"offset":0,"limit":20}"#).unwrap();
+    let reply = serde_json::to_value(h.request(search)).unwrap();
+    assert_eq!(reply["result"], "visual_results");
+    assert_eq!(reply["results"][0]["filename"], "cat.png");
+    assert_eq!(reply["results"][0]["score"], 1.0);
+
+    let status = serde_json::to_value(h.request(Request::Status)).unwrap();
+    assert_eq!(status["visual"]["state"], "available");
+
+    let off = serde_json::to_value(Harness::new().visual_search_with("cat", SearchFilters::default())).unwrap();
+    assert_eq!((off["result"].as_str(), off["code"].as_str()), (Some("error"), Some("visual_unavailable")));
+}

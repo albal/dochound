@@ -61,6 +61,12 @@ Upload Blob checks the bytes against their hash, queues a Job and replies `queue
 
 The daemon carries on with its Jobs after Thunderbird closes, since the shim starts it in its own session. It exits once no Job is extracting or waiting to start (a paused queue counts as idle) and no client has been connected for 30 seconds. `dochound-daemon --no-idle-exit` keeps it running, for a systemd user service.
 
+## Visual Search
+
+With a local [Immich](https://immich.app) machine-learning service, the search tab's **Visual** mode finds images by describing them. It is off by default. Switch it on under **Immich settings** in the search tab, or with `{"op": "update_settings", "immich": {"enabled": true, "endpoint": "http://127.0.0.1:3003", "model": "ViT-B-16-SigLIP2__webli"}}`. The endpoint must be `http://` to a loopback address. Immich ML loads whichever CLIP model a request names, so set `model` to the one your Immich server uses (new installs use `ViT-B-16-SigLIP2__webli`, and older ones `ViT-B-32__openai`) and it is already downloaded.
+
+While an image Blob's Job runs, the daemon sends its bytes to Immich and stores the image embedding with the model name. `{"op": "visual_search", "description": "receipt on wooden table"}` embeds the description and ranks image Blobs by cosine similarity, using only embeddings from the current model. It takes the same filters and paging as Text Search. Status's `visual` says whether Visual Search is `disabled`, `available` or `unavailable` (with the error), and how many images have an embedding. If Immich is down, or replies in a format DocHound doesn't know, Visual Search fails with `visual_unavailable`, and indexing and Text Search carry on. Immich is reached only through the `Embedder` trait in `crates/daemon/src/visual.rs`; the HTTP adapter is `crates/daemon/src/immich.rs`.
+
 ## Installing on Linux
 
 `packaging/linux/build-packages.sh` builds a `.deb`, an `.rpm` and `dochound-<version>-linux-<arch>.tar.gz` in `dist/`. It needs Linux and [nFPM](https://nfpm.goreleaser.com/install/).

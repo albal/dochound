@@ -137,6 +137,16 @@ browser.runtime.onMessage.addListener((message) => {
         offset: message.offset ?? 0,
         limit: message.limit ?? 20,
       });
+    case "visual_search":
+      return getDaemon().request({
+        op: "visual_search",
+        description: message.description,
+        filters: message.filters ?? {},
+        offset: message.offset ?? 0,
+        limit: message.limit ?? 20,
+      });
+    case "update_immich_settings":
+      return getDaemon().request({ op: "update_settings", immich: message.immich });
     case "open_message":
       return opener.open(message.sighting);
     case "list_sightings":
