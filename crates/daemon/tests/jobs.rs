@@ -410,7 +410,7 @@ fn old_text_stays_searchable_until_the_forced_job_has_run() {
 }
 
 #[test]
-fn a_forced_re_extraction_that_fails_leaves_a_failed_blob_with_no_text() {
+fn a_forced_re_extraction_that_fails_keeps_the_old_text_and_shows_the_error() {
     let mut h = Harness::new();
     h.gate.open();
     h.index("unocrable layer");
@@ -419,12 +419,15 @@ fn a_forced_re_extraction_that_fails_leaves_a_failed_blob_with_no_text() {
 
     h.upload("unocrable layer", true);
     h.wait_for(counts(0, 0, 0, 1));
-    assert!(h.search("unocrable").is_empty(), "no old version of the text is kept");
+    let results = h.search("unocrable");
+    assert_eq!(results.len(), 1, "the old text stays searchable");
+    assert_eq!(results[0].method.as_deref(), Some("fake"));
     assert_eq!(h.status().2[0].error, "could not read unocrable layer");
 
     h.upload("unocrable layer", false);
     h.wait_for(counts(0, 0, 1, 0));
-    assert_eq!(h.search("unocrable").len(), 1, "a plain retry brings it back");
+    assert_eq!(h.search("unocrable").len(), 1, "a plain retry indexes it again");
+    assert!(h.status().2.is_empty());
 }
 
 #[test]

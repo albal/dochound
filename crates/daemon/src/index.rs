@@ -811,18 +811,17 @@ impl Index {
         tx.commit()
     }
 
-    /// Marks the Job failed with its error. A failed Blob has no text, so a
-    /// failed re-extraction drops the text an earlier Job stored.
+    /// Marks the Job failed with its error. A Blob that had text from an
+    /// earlier Job keeps it, still searchable: text is replaced only once a
+    /// new Job succeeds (ADR-0002).
     pub fn fail_job(&mut self, hash: &str, error: &str, now_ms: i64) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
+        self.conn.execute(
             "UPDATE blobs SET job_state = 'failed', error = ?2, failed_at = ?3, staging = NULL,
-                 force_ocr = 0, method = NULL, language = NULL, indexed_at = NULL
+                 force_ocr = 0
              WHERE hash = ?1",
             params![hash, error, now_ms],
         )?;
-        tx.execute("DELETE FROM blob_text WHERE rowid = (SELECT id FROM blobs WHERE hash = ?1)", [hash])?;
-        tx.commit()
+        Ok(())
     }
 
     /// Records that the Blob is an image, with its embedding from `model`
