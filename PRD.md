@@ -84,7 +84,7 @@ Thunderbird's MailExtension `messages` API exposes `listAttachments()` and `getA
 
 ### 4.4 Optional Immich ML Engine Integration
 
-* **Deployment model:** User runs a local `immich-machine-learning` container/service bound strictly to `127.0.0.1` (no public exposure).
+* **Deployment model:** User runs an `immich-machine-learning` container/service, on the same machine (`127.0.0.1`) or another machine on their own network (no public exposure; see ADR-0004).
 * **Capability:** Request image/CLIP-style embeddings for image attachments (and text embeddings for semantic queries).
 * **Resilience:** Treat Immich ML as **optional & degraded-graceful**—if unreachable or version-mismatched, OCR + SQLite FTS5 still work normally. Store `model_name` alongside vectors so model upgrades trigger clean re-embedding rather than silent bad matches.
 
@@ -113,7 +113,7 @@ Thunderbird's MailExtension `messages` API exposes `listAttachments()` and `getA
 ## 7. Security, Privacy & Operational Guardrails
 
 * **Strict `allowed_extensions`:** Native host manifest only accepts the exact add-on ID.
-* **Localhost-only bindings:** Daemon IPC and optional Immich ML endpoint bind to loopback only; no LAN/WAN listeners.
+* **Localhost-only bindings:** Daemon IPC binds to loopback only; no LAN/WAN listeners. The optional Immich ML endpoint may be another machine on the user's network, over plain HTTP (ADR-0004).
 * **ATN & manifest hygiene:** Request only needed permissions (`messagesRead`, `nativeMessaging`) and follow vendoring/review rules if distributing on ATN.
 * **Large-file transfer:** Native Messaging JSON payloads have strict size limits—for large attachments, write to a `0600` temp file in the staging dir and pass the path/handle to the daemon, or chunk over the local socket.
 * **Message ID volatility:** Thunderbird's numeric `messageId` is not permanent across restarts/moves; always persist `rfc_message_id` + folder/header metadata for reliable jump-to-message.

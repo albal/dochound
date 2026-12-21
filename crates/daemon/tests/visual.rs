@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
-use dochound_daemon::visual::{Embedder, Target};
+use dochound_daemon::visual::{self, Embedder, Target};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
@@ -301,17 +301,54 @@ fn the_immich_endpoint_and_model_can_be_changed() {
 }
 
 #[test]
-fn an_immich_endpoint_that_is_not_loopback_is_rejected() {
+fn an_immich_endpoint_on_the_network_is_accepted() {
     let h = Harness::new();
     for endpoint in [
         "http://192.168.1.10:3003",
         "http://immich.local:3003",
+        "http://sindbad.lab.tsew.net:3003",
         "http://10.0.0.1",
         "http://[2001:db8::1]:3003",
+    ] {
+        let reply = h.immich(ImmichUpdate { endpoint: Some(endpoint.into()), ..Default::default() });
+        assert!(matches!(reply, Reply::Settings(_)), "{endpoint} refused: {reply:?}");
+        assert_eq!(h.settings().immich.endpoint, endpoint);
+    }
+}
+
+#[test]
+fn an_immich_endpoint_is_reduced_to_the_host_and_port_it_calls() {
+    for (endpoint, addr) in [
+        ("http://127.0.0.1:3003", "127.0.0.1:3003"),
+        ("http://localhost:3003/", "127.0.0.1:3003"),
+        ("http://[::1]:3100", "[::1]:3100"),
+        ("http://Immich.LAN:3003", "immich.lan:3003"),
+        ("http://192.168.1.10", "192.168.1.10:80"),
+        ("http://[2001:DB8::1]:3003", "[2001:db8::1]:3003"),
+    ] {
+        assert_eq!(visual::parse_endpoint(endpoint).as_deref(), Ok(addr), "{endpoint}");
+    }
+}
+
+#[test]
+fn a_malformed_immich_endpoint_is_rejected() {
+    let h = Harness::new();
+    for endpoint in [
         "http://0.0.0.0:3003",
+        "http://[::]:3003",
+        "http://224.0.0.1:3003",
         "https://127.0.0.1:3003",
         "http://127.0.0.1@evil.example:3003",
         "http://127.0.0.1:3003/predict",
+        "http://immich.lan:3003?x=1",
+        "http://immich.lan:port",
+        "http://[immich.lan]:3003",
+        "http://[127.0.0.1]:3003",
+        "http://-immich.lan:3003",
+        "http://immich..lan:3003",
+        "http://immich_lan:3003",
+        "http://127.1:3003",
+        "http://:3003",
         "127.0.0.1:3003",
         "",
     ] {

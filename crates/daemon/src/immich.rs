@@ -10,9 +10,10 @@
 //! model it runs: each request names one.
 //!
 //! Requests go only to the [`Target`]'s address, which the daemon has
-//! checked is loopback, with no proxy and no redirects.
+//! checked, with no proxy and no redirects. It may be another machine on the
+//! network: plain HTTP, so images and descriptions cross the network
+//! unencrypted (ADR-0004).
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -56,7 +57,7 @@ impl ImmichMl {
         let parts = [Part::Text("entries", entries.as_bytes()), input];
         let (content_type, body) = multipart(&parts);
         let reply = agent
-            .post(url(target.addr, "/predict"))
+            .post(url(&target.addr, "/predict"))
             .header("Content-Type", content_type)
             .send(&body[..]);
         let (status, text) = read(reply)?;
@@ -69,7 +70,7 @@ impl ImmichMl {
 
 impl Embedder for ImmichMl {
     fn check(&self, target: &Target) -> Result<(), String> {
-        let (status, text) = read(self.quick.get(url(target.addr, "/ping")).call())?;
+        let (status, text) = read(self.quick.get(url(&target.addr, "/ping")).call())?;
         if status != 200 || text.trim() != "pong" {
             return Err(format!(
                 "the service at {} is not Immich ML: /ping did not answer pong",
@@ -100,7 +101,7 @@ fn agent(timeout: Duration) -> Agent {
         .into()
 }
 
-fn url(addr: SocketAddr, path: &str) -> String {
+fn url(addr: &str, path: &str) -> String {
     format!("http://{addr}{path}")
 }
 

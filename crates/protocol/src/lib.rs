@@ -139,15 +139,16 @@ impl Default for Settings {
     }
 }
 
-/// Where Visual Search gets its embeddings: a local Immich ML service.
+/// Where Visual Search gets its embeddings: an Immich ML service, on this
+/// machine or the network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImmichSettings {
     /// Visual Search is off until the user switches it on.
     pub enabled: bool,
-    /// Base URL of the Immich ML service. Only a loopback address is
-    /// accepted: `http://127.0.0.1:3003`, `http://[::1]:3003` or
-    /// `http://localhost:3003`.
+    /// Base URL of the Immich ML service: plain `http://` to a host name or
+    /// IP address, on this machine or the network, such as
+    /// `http://127.0.0.1:3003` or `http://immich.lan:3003`.
     pub endpoint: String,
     /// The CLIP model Immich runs, such as `ViT-B-16-SigLIP2__webli`. Immich
     /// ML loads whichever model each request names, so use the one your
