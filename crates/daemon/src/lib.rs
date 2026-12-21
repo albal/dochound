@@ -219,6 +219,9 @@ impl Inner {
                 if let Some(on) = change.encrypted_mail {
                     account.encrypted_mail = on;
                 }
+                if let Some(on) = change.new_mail {
+                    account.new_mail = on;
+                }
             }
             let json = serde_json::to_string(&next).map_err(internal)?;
             self.index().save_settings_json(&json).map_err(internal)?;

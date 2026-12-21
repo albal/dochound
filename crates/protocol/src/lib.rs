@@ -93,14 +93,17 @@ pub struct Settings {
 
 /// One Account's opt-ins, all off by default.
 ///
-/// Later per-Account opt-ins (such as indexing new mail) are added here,
-/// each with a serde default so stored settings still load.
+/// Each opt-in has a serde default, so settings stored before it existed
+/// still load.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccountSettings {
     /// Index Attachments of S/MIME and PGP encrypted messages. Off, they are
     /// Skipped Sightings ([`SkipReason::Encrypted`]) and never decrypted.
     pub encrypted_mail: bool,
+    /// Index new mail as it arrives in this Account, through the same path
+    /// (Check Blob and the skip rules) as indexing by hand.
+    pub new_mail: bool,
 }
 
 /// The opt-ins of one Account to change; fields left out keep their value.
@@ -108,6 +111,7 @@ pub struct AccountSettings {
 #[serde(default)]
 pub struct AccountSettingsUpdate {
     pub encrypted_mail: Option<bool>,
+    pub new_mail: Option<bool>,
 }
 
 impl Default for Settings {
