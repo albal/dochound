@@ -31,7 +31,7 @@ pub mod server;
 pub mod visual;
 
 use extract::{ExtractOptions, Extraction, Extractor, Pipeline};
-use index::{EmbedJob, Index, QueuedJob, Removed};
+use index::{EmbedJob, Index, Page, QueuedJob, Removed};
 use visual::{Embedder, Health, NoEmbedder, Target};
 
 /// A handle on the daemon. Cheap to share: worker threads hold the same state.
@@ -60,8 +60,9 @@ impl Daemon {
         Self::with_parts(paths, Box::new(Pipeline::default()), Box::new(immich::ImmichMl::new()))
     }
 
-    /// Opens the Index and starts any Jobs left queued, or interrupted, by
-    /// an earlier daemon.
+    /// Opens the Index with the given extractor and no Immich, as tests
+    /// use it. Like every constructor, it starts any Jobs left queued, or
+    /// interrupted, by an earlier daemon.
     pub fn with_extractor(paths: &Paths, extractor: Box<dyn Extractor>) -> io::Result<Self> {
         Self::with_parts(paths, extractor, Box::new(NoEmbedder))
     }
@@ -263,11 +264,7 @@ impl Inner {
             .index()
             .visual_search(&query, &target.model, &q.filters, q.offset, q.limit.clamp(1, MAX_PAGE))
             .map_err(internal)?;
-        Ok(Reply::VisualResults {
-            results: page.items,
-            has_more: page.next_offset.is_some(),
-            next_offset: page.next_offset,
-        })
+        Ok(page_reply(page, |results, has_more, next_offset| Reply::VisualResults { results, has_more, next_offset }))
     }
 
     fn text_search(&self, q: &TextSearch) -> Result<Reply, Reply> {
@@ -276,11 +273,7 @@ impl Inner {
             .index()
             .text_search(&q.query, &q.filters, q.offset, q.limit.clamp(1, MAX_PAGE))
             .map_err(internal)?;
-        Ok(Reply::SearchResults {
-            results: page.items,
-            has_more: page.next_offset.is_some(),
-            next_offset: page.next_offset,
-        })
+        Ok(page_reply(page, |results, has_more, next_offset| Reply::SearchResults { results, has_more, next_offset }))
     }
 
     fn list_sightings(&self, l: &ListSightings) -> Result<Reply, Reply> {
@@ -290,11 +283,7 @@ impl Inner {
             .index()
             .list_sightings(&l.hash, &l.filters, l.offset, l.limit.clamp(1, MAX_PAGE))
             .map_err(internal)?;
-        Ok(Reply::Sightings {
-            sightings: page.items,
-            has_more: page.next_offset.is_some(),
-            next_offset: page.next_offset,
-        })
+        Ok(page_reply(page, |sightings, has_more, next_offset| Reply::Sightings { sightings, has_more, next_offset }))
     }
 
     fn check_blob(&self, c: &CheckBlob) -> Result<Reply, Reply> {
@@ -415,9 +404,7 @@ impl Inner {
     }
 
     fn record_sighting(&self, s: &RecordSighting) -> Result<Reply, Reply> {
-        if s.account.key.is_empty() || s.message_id.is_empty() || s.folder.is_empty() {
-            return Err(bad_request("account key, message_id and folder are required"));
-        }
+        require_message_in_folder(&s.account.key, &s.message_id, &s.folder)?;
         match (&s.hash, s.skip_reason) {
             (Some(hash), None) => check_hash_format(hash)?,
             (None, Some(_)) => {}
@@ -432,28 +419,21 @@ impl Inner {
     }
 
     fn remove_location(&self, r: &RemoveLocation) -> Result<Reply, Reply> {
-        if r.account.key.is_empty() || r.message_id.is_empty() || r.folder.is_empty() {
-            return Err(Reply::error(
-                ErrorCode::BadRequest,
-                "account key, message_id and folder are required",
-            ));
-        }
+        require_message_in_folder(&r.account.key, &r.message_id, &r.folder)?;
         let removed = self
             .index()
             .remove_location(&r.account.key, &r.message_id, &r.folder)
             .map_err(internal)?;
-        Ok(self.removed(removed))
+        Ok(self.location_removed_reply(removed))
     }
 
     fn reconcile_message(&self, r: &ReconcileMessage) -> Result<Reply, Reply> {
-        if r.account.key.is_empty() || r.message_id.is_empty() || r.folder.is_empty() {
-            return Err(bad_request("account key, message_id and folder are required"));
-        }
+        require_message_in_folder(&r.account.key, &r.message_id, &r.folder)?;
         let removed = self
             .index()
             .reconcile_message(&r.account.key, &r.message_id, &r.folder, &r.part_names)
             .map_err(internal)?;
-        Ok(self.removed(removed))
+        Ok(self.location_removed_reply(removed))
     }
 
     fn move_location(&self, m: &MoveLocation) -> Result<Reply, Reply> {
@@ -512,9 +492,9 @@ impl Inner {
         }
     }
 
-    /// The reply to a clean-up, after deleting the staging files of the
-    /// queued Jobs it dropped.
-    fn removed(&self, removed: Removed) -> Reply {
+    /// The Location Removed reply to a clean-up, after deleting the staging
+    /// files of the queued Jobs it dropped.
+    fn location_removed_reply(&self, removed: Removed) -> Reply {
         self.delete_staging(&removed);
         Reply::LocationRemoved {
             locations: removed.locations,
@@ -530,7 +510,7 @@ impl Inner {
         let staged = StagedFile::new(&self.staging_dir, &u.staging)?;
         check_hash_format(&u.hash)?;
         let (actual, size) = sha256_file(&staged.0).map_err(|e| {
-            Reply::error(ErrorCode::BadRequest, format!("cannot read staging file: {e}"))
+            bad_request(format!("cannot read staging file: {e}"))
         })?;
         if actual != u.hash {
             return Err(Reply::error(
@@ -730,6 +710,20 @@ fn bad_request(message: impl Into<String>) -> Reply {
     Reply::error(ErrorCode::BadRequest, message)
 }
 
+/// A paged reply: `reply` gets the page's items, whether there are more,
+/// and where the next page starts.
+fn page_reply<T>(page: Page<T>, reply: impl FnOnce(Vec<T>, bool, Option<u32>) -> Reply) -> Reply {
+    reply(page.items, page.next_offset.is_some(), page.next_offset)
+}
+
+/// A request about one message in one folder must name all three.
+fn require_message_in_folder(account_key: &str, message_id: &str, folder: &str) -> Result<(), Reply> {
+    if account_key.is_empty() || message_id.is_empty() || folder.is_empty() {
+        return Err(bad_request("account key, message_id and folder are required"));
+    }
+    Ok(())
+}
+
 /// A staging file, deleted when dropped so no plaintext copy outlives the Job.
 struct StagedFile(PathBuf);
 
@@ -741,10 +735,7 @@ impl StagedFile {
             && !name.contains('/')
             && !name.contains('\0');
         if !plain {
-            return Err(Reply::error(
-                ErrorCode::BadRequest,
-                "staging must be a file name inside the staging directory",
-            ));
+            return Err(bad_request("staging must be a file name inside the staging directory"));
         }
         Ok(StagedFile(staging_dir.join(name)))
     }
@@ -832,10 +823,7 @@ fn check_filters(f: &SearchFilters) -> Result<(), Reply> {
     if f.file_types.iter().all(|t| is_extension(t)) {
         Ok(())
     } else {
-        Err(Reply::error(
-            ErrorCode::BadRequest,
-            "file_types must be filename extensions without the dot, e.g. \"pdf\"",
-        ))
+        Err(bad_request("file_types must be filename extensions without the dot, e.g. \"pdf\""))
     }
 }
 
@@ -848,8 +836,7 @@ fn check_languages(languages: &[String]) -> Result<(), Reply> {
             && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     };
     if languages.is_empty() || !languages.iter().all(plain) {
-        return Err(Reply::error(
-            ErrorCode::BadRequest,
+        return Err(bad_request(
             "ocr_languages must be one or more tesseract language codes, such as eng or chi_sim",
         ));
     }
@@ -860,10 +847,7 @@ fn check_hash_format(hash: &str) -> Result<(), Reply> {
     if hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         Ok(())
     } else {
-        Err(Reply::error(
-            ErrorCode::BadRequest,
-            "hash must be a lowercase hex SHA-256",
-        ))
+        Err(bad_request("hash must be a lowercase hex SHA-256"))
     }
 }
 
