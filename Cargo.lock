@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "dochound-daemon"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dochound-protocol",
  "hex",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "dochound-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "dochound-shim"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "dochound-daemon",
