@@ -4,6 +4,7 @@
 
 import { connectDaemon } from "./core/daemon-client.js";
 import { createIndexer } from "./core/indexer.js";
+import { createMessageOpener } from "./core/open-message.js";
 
 const NATIVE_HOST = "dochound";
 const MENU_INDEX = "dochound-index";
@@ -23,6 +24,14 @@ function getDaemon() {
 const indexer = createIndexer({
   messages: browser.messages,
   accounts: browser.accounts,
+  daemon: { request: (body) => getDaemon().request(body) },
+});
+
+const opener = createMessageOpener({
+  accounts: browser.accounts,
+  folders: browser.folders,
+  messages: browser.messages,
+  messageDisplay: browser.messageDisplay,
   daemon: { request: (body) => getDaemon().request(body) },
 });
 
@@ -93,6 +102,9 @@ browser.runtime.onMessage.addListener((message) => {
       offset: message.offset ?? 0,
       limit: message.limit ?? 20,
     });
+  }
+  if (message?.type === "open_message") {
+    return opener.open(message.sighting);
   }
   return undefined;
 });

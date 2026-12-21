@@ -30,14 +30,16 @@ function describeMessage(s) {
 }
 
 async function openMessage(result, button) {
+  let outcome;
   try {
-    // TODO(#8): try each Location, and fall back to a header search for a
-    // Synthetic Message-ID.
-    await browser.messageDisplay.open({ headerMessageId: result.sighting.message_id, location: "tab", active: true });
+    outcome = await browser.runtime.sendMessage({ type: "open_message", sighting: result.sighting });
   } catch (e) {
+    console.warn("DocHound: cannot open message:", e);
+    outcome = { opened: false };
+  }
+  if (!outcome.opened) {
     button.disabled = true;
     button.textContent = "Message not found";
-    console.warn("DocHound: cannot open message:", e);
   }
 }
 
