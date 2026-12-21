@@ -1,9 +1,11 @@
-// The DocHound search tab: runs Text Search and opens the matching message.
+// The DocHound search tab: runs Text Search or Visual Search and opens the
+// matching message.
 
 import { accountKey } from "../core/indexer.js";
 import { describeSkipped } from "../core/jobs.js";
 import { newMailUpdate } from "../core/new-mail.js";
 import { buildFilters, folderPaths, othersLabel } from "../core/search-request.js";
+import { immichUpdate, searchMessage, visualStatusText } from "../core/visual.js";
 import { encryptedMailUpdate, EXTRACTABLE_TYPES, skipSettingsUpdate } from "../core/skips.js";
 
 const PAGE_SIZE = 20;
@@ -34,6 +36,10 @@ const newMailAccounts = document.getElementById("new-mail-accounts");
 const skipSettingsStatus = document.getElementById("skip-settings-status");
 const accountSelect = document.getElementById("filter-account");
 const folderList = document.getElementById("folder-paths");
+const visualMode = document.getElementById("mode-visual");
+const visualStatus = document.getElementById("visual-status");
+const immichForm = document.getElementById("immich-form");
+const immichError = document.getElementById("immich-error");
 
 /** Folder paths by Account key, for the folder filter's suggestions. */
 const foldersByAccount = new Map();
@@ -144,8 +150,14 @@ function wireOthers(card, result, filters) {
 function renderResult(result, filters) {
   const card = cardTemplate.content.firstElementChild.cloneNode(true);
   card.querySelector(".filename").textContent = result.filename;
-  card.querySelector(".method").textContent = describeMethod(result);
-  renderSnippet(card.querySelector(".snippet"), result.snippet.replaceAll("\f", ""));
+  if (result.score != null) {
+    // A Visual Search result: ranked by picture, so there is no snippet.
+    card.querySelector(".method").textContent = `similarity ${result.score.toFixed(3)}`;
+    card.querySelector(".snippet").hidden = true;
+  } else {
+    card.querySelector(".method").textContent = describeMethod(result);
+    renderSnippet(card.querySelector(".snippet"), result.snippet.replaceAll("\f", ""));
+  }
   card.querySelector(".message").textContent = describeMessage(result.sighting);
   const open = card.querySelector(".open");
   open.addEventListener("click", () => openMessage(result, open));
@@ -162,8 +174,17 @@ function renderResult(result, filters) {
 
 let paused = false;
 
-function renderStatus({ jobs, paused: isPaused, recent_errors: errors, skipped }) {
+/** Shows whether Visual Search can be used, and offers the Visual mode only then. */
+function renderVisual(visual) {
+  const { text, usable } = visualStatusText(visual);
+  visualStatus.textContent = text;
+  visualMode.disabled = !usable;
+  if (!usable && visualMode.checked) form.elements.mode.value = "text";
+}
+
+function renderStatus({ jobs, paused: isPaused, recent_errors: errors, skipped, visual }) {
   paused = isPaused;
+  renderVisual(visual);
   const skips = describeSkipped(skipped);
   skipCounts.hidden = !skips;
   skipCounts.textContent = skips ? `Skipped attachments: ${skips}` : "";
@@ -194,6 +215,11 @@ async function refreshStatus() {
     renderStatus(await browser.runtime.sendMessage({ type: "status" }));
     const settings = await browser.runtime.sendMessage({ type: "get_settings" });
     concurrencyInput.value = settings.concurrency;
+    if (settings.immich && !immichForm.contains(document.activeElement)) {
+      document.getElementById("immich-enabled").checked = settings.immich.enabled;
+      document.getElementById("immich-endpoint").value = settings.immich.endpoint;
+      document.getElementById("immich-model").value = settings.immich.model;
+    }
     renderSkipSettings(settings);
   } catch (e) {
     jobCounts.textContent = `Cannot reach the DocHound daemon: ${e.message}`;
@@ -208,6 +234,23 @@ async function updateJobSettings(change) {
     jobCounts.textContent = `Cannot change indexing settings: ${e.message}`;
   }
 }
+
+immichForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  immichError.textContent = "";
+  const immich = immichUpdate({
+    enabled: document.getElementById("immich-enabled").checked,
+    endpoint: document.getElementById("immich-endpoint").value,
+    model: document.getElementById("immich-model").value,
+  });
+  try {
+    await browser.runtime.sendMessage({ type: "update_immich_settings", immich });
+    visualStatus.textContent = "Checking Immich…";
+    await refreshStatus();
+  } catch (e) {
+    immichError.textContent = e.message;
+  }
+});
 
 pauseButton.addEventListener("click", () => updateJobSettings({ paused: !paused }));
 concurrencyInput.addEventListener("change", () => {
@@ -303,7 +346,7 @@ function showStatus() {
   const n = list.childElementCount;
   status.textContent = n
     ? `${n} result${n === 1 ? "" : "s"}${current.next != null ? ", more available" : ""}`
-    : "No attachments match.";
+    : current.mode === "visual" ? "No images to search yet." : "No attachments match.";
 }
 
 /** Fetches the next page of the current search and appends it. */
@@ -311,9 +354,9 @@ async function loadPage() {
   const search = current;
   moreButton.disabled = true;
   try {
-    const reply = await browser.runtime.sendMessage({
-      type: "text_search", query: search.query, filters: search.filters, offset: search.next, limit: PAGE_SIZE,
-    });
+    const reply = await browser.runtime.sendMessage(
+      searchMessage(search.mode, search.query, search.filters, search.next, PAGE_SIZE),
+    );
     if (search !== current) return; // A newer search replaced this one.
     list.append(...reply.results.map((r) => renderResult(r, search.filters)));
     search.next = reply.has_more ? reply.next_offset : null;
@@ -330,7 +373,7 @@ form.addEventListener("submit", (event) => {
   event.preventDefault();
   const query = queryInput.value.trim();
   if (!query) return;
-  current = { query, filters: currentFilters(), next: 0 };
+  current = { mode: form.elements.mode.value, query, filters: currentFilters(), next: 0 };
   status.textContent = "Searching…";
   list.replaceChildren();
   moreButton.hidden = true;
@@ -338,6 +381,14 @@ form.addEventListener("submit", (event) => {
 });
 
 moreButton.addEventListener("click", loadPage);
+
+for (const radio of form.elements.mode) {
+  radio.addEventListener("change", () => {
+    queryInput.placeholder = form.elements.mode.value === "visual"
+      ? "Describe the image, e.g. receipt on a wooden table"
+      : "Search attachment text and filenames";
+  });
+}
 
 /** Suggests the folders of the chosen Account (or of all) for the folder filter. */
 function suggestFolders() {
