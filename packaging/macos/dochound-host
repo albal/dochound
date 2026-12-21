@@ -1,0 +1,9 @@
+#!/bin/sh
+# The native messaging host that Thunderbird starts on macOS. Thunderbird
+# opened from the Dock or Finder gets only /usr/bin:/bin:/usr/sbin:/sbin as
+# PATH, so the daemon the shim starts would never find Homebrew's or
+# MacPorts' pdftotext, ocrmypdf and tesseract. Their folders go after the
+# inherited PATH, so a Thunderbird started from a terminal keeps its order.
+PATH=${PATH:-/usr/bin:/bin}:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin
+export PATH
+exec "$(dirname "$0")/dochound-shim" "$@"
