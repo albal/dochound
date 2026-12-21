@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use dochound_protocol::paths::create_private_dir;
 use dochound_protocol::UploadChunk;
 
 struct Upload {
@@ -28,7 +29,7 @@ pub struct Uploads {
 
 impl Uploads {
     pub fn new(dir: &Path) -> io::Result<Self> {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        create_private_dir(dir)?;
         Ok(Uploads { dir: dir.to_path_buf(), open: HashMap::new(), counter: 0 })
     }
 

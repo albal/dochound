@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use dochound_protocol::paths::Paths;
+use dochound_protocol::paths::{create_private_dir, Paths};
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -38,7 +38,7 @@ pub fn connect_or_start(paths: &Paths) -> io::Result<UnixStream> {
 /// closing the shim (which signals the shim's whole process group).
 fn start(paths: &Paths) -> io::Result<()> {
     let exe = daemon_path()?;
-    create_data_dir(paths)?;
+    create_private_dir(&paths.data_dir)?;
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -65,9 +65,4 @@ fn daemon_path() -> io::Result<PathBuf> {
     }
     let shim = std::env::current_exe()?;
     Ok(shim.with_file_name("dochound-daemon"))
-}
-
-fn create_data_dir(paths: &Paths) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&paths.data_dir)
 }

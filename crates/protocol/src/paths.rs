@@ -6,7 +6,10 @@
 //! `$XDG_DATA_HOME` is set.
 
 use std::env;
-use std::path::PathBuf;
+use std::fs::DirBuilder;
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
@@ -40,6 +43,11 @@ impl Paths {
         }
         Some(paths)
     }
+}
+
+/// Creates `dir` (and parents) with mode `0700`, private to the user.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 fn data_dir() -> Option<PathBuf> {

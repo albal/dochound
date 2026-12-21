@@ -10,13 +10,12 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dochound_protocol::paths::Paths;
+use dochound_protocol::paths::{create_private_dir, Paths};
 use dochound_protocol::{
     CheckBlob, EmbeddingsToRebuild, ErrorCode, JobState, ListSightings, MoveLocation, RebuildProgress,
     ReconcileFolder, ReconcileMessage, RecordSighting, RemoveLocation, Reply, Request, SearchFilters,
@@ -876,9 +875,4 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-/// Creates `dir` (and parents) with mode `0700`.
-pub fn create_private_dir(dir: &Path) -> io::Result<()> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }

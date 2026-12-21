@@ -12,12 +12,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dochound_protocol::framing::{read_message, write_json};
-use dochound_protocol::paths::Paths;
+use dochound_protocol::paths::{create_private_dir, Paths};
 use dochound_protocol::{Envelope, ErrorCode, Reply, Request};
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::stat::{umask, Mode};
 
-use crate::{create_private_dir, Daemon};
+use crate::Daemon;
 
 /// A bound socket, held together with the single-instance lock.
 pub struct Server {
