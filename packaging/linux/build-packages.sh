@@ -21,6 +21,9 @@ export DOCHOUND_VERSION DOCHOUND_ARCH
 
 mkdir -p target/packaging dist
 packaging/linux/dochound-setup manifest /usr/lib/dochound/dochound-shim > target/packaging/dochound.json
+# The .deb carries the add-on, named by its ID, for Debian's Thunderbird.
+XPI=$(packaging/addon/make-xpi.sh --out target/packaging)
+mv "$XPI" target/packaging/dochound@albal.github.io.xpi
 
 nfpm package --config packaging/linux/nfpm.yaml --packager deb --target dist/
 nfpm package --config packaging/linux/nfpm.yaml --packager rpm --target dist/

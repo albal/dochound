@@ -3,6 +3,7 @@
 // level so the event page wakes for them.
 
 import { connectDaemon } from "./core/daemon-client.js";
+import { hostProblem, hostProblemLabel, setupHelp } from "./core/host-help.js";
 import { createIndexer } from "./core/indexer.js";
 import { badgeFor, createJobActions, createStatusPoller } from "./core/jobs.js";
 import { createNewMailWatcher } from "./core/new-mail.js";
@@ -37,6 +38,33 @@ const indexer = createIndexer({
 /** The last Status the daemon sent, for the badge's title. */
 let lastStatus = null;
 
+/** Why the native host cannot be reached, or null while it answers. */
+let hostState = null;
+
+/** The host problem and how to fix it, as the search tab shows them. */
+async function hostInfo() {
+  if (!hostState) return { problem: null, help: null };
+  const platform = await browser.runtime.getPlatformInfo();
+  return { problem: hostState, help: setupHelp(platform, browser.runtime.getManifest().version) };
+}
+
+/**
+ * Records whether the native host can be reached, after any request that
+ * reached it or failed to. Updates the badge and the search tab when that
+ * changes. Returns the problem, or null.
+ */
+function noteHost(error) {
+  const problem = error ? hostProblem(error) : null;
+  if (error && !problem) return null; // The daemon answered with an error of its own.
+  if (JSON.stringify(problem) === JSON.stringify(hostState)) return problem;
+  hostState = problem;
+  renderBadge().catch((e) => console.warn("DocHound: badge:", e));
+  hostInfo()
+    .then((info) => tellSearchTab({ type: "host", ...info }))
+    .catch((e) => console.warn("DocHound: setup help:", e));
+  return problem;
+}
+
 /** Passes a message to any open search tab. */
 function tellSearchTab(message) {
   browser.runtime.sendMessage(message).catch(() => {
@@ -64,6 +92,13 @@ async function renderBadge() {
   if (state.current) text = progressBadge(state.current);
   else if (state.last?.error && !text) text = "!";
   const line = progressLabel(state);
+  if (hostState) {
+    // Nothing else works until the host is installed or fixed.
+    await browser.action.setBadgeText({ text: "!" });
+    await browser.action.setTitle({ title: `DocHound: ${hostProblemLabel(hostState)}\nOpen DocHound to see how to fix it.` });
+    await browser.action.setBadgeBackgroundColor({ color: "#c5221f" });
+    return;
+  }
   await browser.action.setBadgeText({ text });
   await browser.action.setTitle({ title: line ? `DocHound: ${line}\n${jobs.title}` : jobs.title });
   await browser.action.setBadgeBackgroundColor({ color: text === "!" ? "#c5221f" : "#3367d6" });
@@ -72,6 +107,7 @@ async function renderBadge() {
 /** Shows Status on the toolbar badge and passes it to any open search tab. */
 async function showStatus(status) {
   lastStatus = status;
+  noteHost(null);
   await renderBadge();
   tellSearchTab({ type: "status", status });
 }
@@ -82,7 +118,10 @@ const statusPoller = createStatusPoller({
     showStatus(status).catch((e) => console.warn("DocHound: badge:", e));
     rebuildIfNeeded(status);
   },
-  onError: (e) => console.warn("DocHound: cannot read the daemon's status:", e.message),
+  onError: (e) => {
+    noteHost(e);
+    console.warn("DocHound: cannot read the daemon's status:", e.message);
+  },
 });
 
 const opener = createMessageOpener({
@@ -190,9 +229,17 @@ function openSearchTab() {
   return browser.tabs.create({ url: SEARCH_PAGE });
 }
 
-browser.runtime.onInstalled.addListener(() => {
+browser.runtime.onInstalled.addListener(({ reason }) => {
   browser.menus.create({ id: MENU_INDEX, title: "Index with DocHound", contexts: ["message_list"] });
   browser.menus.create({ id: MENU_INDEX_FOLDER, title: "Index folder", contexts: ["folder_pane"] });
+  // A first install without the native host opens the search tab, which
+  // says how to install it.
+  getDaemon()
+    .request({ op: "status" })
+    .then((status) => showStatus(status))
+    .catch((e) => {
+      if (noteHost(e)?.missing && reason === "install") openSearchTab();
+    });
 });
 
 // Show Jobs a daemon kept working on while Thunderbird was closed, and
@@ -312,11 +359,20 @@ browser.runtime.onMessage.addListener((message) => {
     case "indexing_progress":
       return Promise.resolve(progress.state());
     case "status":
-      return getDaemon().request({ op: "status" }).then((status) => {
-        if (status.jobs.queued || status.jobs.extracting) statusPoller.kick();
-        rebuildIfNeeded(status);
-        return status;
-      });
+      return getDaemon()
+        .request({ op: "status" })
+        .then((status) => {
+          noteHost(null);
+          if (status.jobs.queued || status.jobs.extracting) statusPoller.kick();
+          rebuildIfNeeded(status);
+          return status;
+        })
+        .catch((e) => {
+          noteHost(e);
+          throw e;
+        });
+    case "host":
+      return hostInfo();
     case "get_settings":
       return getDaemon().request({ op: "get_settings" });
     case "update_jobs_settings":

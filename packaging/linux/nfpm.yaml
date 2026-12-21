@@ -60,5 +60,15 @@ contents:
     file_info: { mode: 0644 }
     packager: rpm
 
+  # The add-on, for Debian's own Thunderbird package, which loads add-ons
+  # from its extensions folder as Debian's webext-* packages rely on.
+  # Thunderbird shows it disabled until the user allows it. Mozilla's builds
+  # (Snap, Flatpak, mozilla.org) never load add-ons from there; their users
+  # install the .xpi from the release.
+  - src: target/packaging/dochound@albal.github.io.xpi
+    dst: /usr/lib/thunderbird/extensions/dochound@albal.github.io.xpi
+    file_info: { mode: 0644 }
+    packager: deb
+
 scripts:
   postinstall: packaging/linux/postinstall.sh
