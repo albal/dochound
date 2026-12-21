@@ -18,3 +18,5 @@ hex = "0.4"
 base64 = "0.23"
 tempfile = "3"
 nix = { version = "0.32", features = ["process", "fs", "user", "signal"] }
+# HTTP to the loopback Immich ML service only: no TLS, gzip or proxies.
+ureq = { version = "3", default-features = false }

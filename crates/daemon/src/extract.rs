@@ -99,6 +99,11 @@ enum Kind {
     Image,
 }
 
+/// Whether the file is an image (PNG, JPEG, WebP or TIFF) by its bytes.
+pub fn is_image(file: &Path) -> bool {
+    matches!(sniff(file), Ok(Some(Kind::Image)))
+}
+
 fn sniff(file: &Path) -> Result<Option<Kind>, String> {
     let mut magic = [0u8; 12];
     let mut f = File::open(file).map_err(|e| e.to_string())?;

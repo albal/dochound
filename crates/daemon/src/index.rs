@@ -4,7 +4,8 @@ use std::path::Path;
 
 use dochound_protocol::{
     Account, JobCounts, JobError, JobState, RecordSighting, SearchFilters, SearchResult,
-    SightingSummary, SkipReason, SkippedCounts, SkippedSighting, MATCH_END, MATCH_START, MAX_REPLY_RESULTS_BYTES,
+    SightingSummary, SkipReason, SkippedCounts, SkippedSighting, VisualResult, MATCH_END, MATCH_START,
+    MAX_REPLY_RESULTS_BYTES,
 };
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -93,6 +94,23 @@ CREATE TEMP TABLE IF NOT EXISTS reconcile_seen (
 /// How long an unfinished Reconcile folder session is kept, in ms.
 const RECONCILE_SESSION_MS: i64 = 60 * 60 * 1000;
 
+/// Created on every open, so Indexes made before Visual Search gain it.
+///
+/// One row per image Blob the daemon has had the bytes of. `vector` is the
+/// embedding `model` made, as little-endian f32s; it is NULL, with `error`
+/// saying why, when none could be made. Rows whose model is not the
+/// current one, or with no vector, are what a rebuild (ticket #12) redoes.
+const EMBEDDINGS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS image_embeddings (
+    blob_id INTEGER PRIMARY KEY REFERENCES blobs(id) ON DELETE CASCADE,
+    model   TEXT,
+    dim     INTEGER,
+    vector  BLOB,
+    error   TEXT
+);
+CREATE INDEX IF NOT EXISTS image_embeddings_model ON image_embeddings(model);
+";
+
 /// Version 1 ran Jobs inline, so it had no queue columns.
 const MIGRATE_1_TO_2: &str = "
 ALTER TABLE blobs ADD COLUMN staging TEXT;
@@ -164,6 +182,7 @@ impl Index {
         }
         conn.execute_batch(SETTINGS_SCHEMA)?;
         conn.execute_batch(RECONCILE_SCHEMA)?;
+        conn.execute_batch(EMBEDDINGS_SCHEMA)?;
         Ok(Index { conn })
     }
 
@@ -646,6 +665,100 @@ impl Index {
         tx.commit()
     }
 
+    /// Records that the Blob is an image, with its embedding from `model`
+    /// or, when there is none, why not. A failure keeps any embedding the
+    /// Blob already has.
+    pub fn store_embedding(
+        &mut self,
+        hash: &str,
+        model: Option<&str>,
+        embedding: std::result::Result<&[f32], &str>,
+    ) -> Result<()> {
+        let (dim, vector, error) = match embedding {
+            Ok(v) => (Some(v.len() as i64), Some(encode_vector(v)), None),
+            Err(e) => (None, None, Some(e)),
+        };
+        self.conn.execute(
+            "INSERT INTO image_embeddings (blob_id, model, dim, vector, error)
+             SELECT id, ?2, ?3, ?4, ?5 FROM blobs WHERE hash = ?1
+             ON CONFLICT (blob_id) DO UPDATE SET model = excluded.model, dim = excluded.dim,
+                 vector = excluded.vector, error = excluded.error
+             -- A failure never replaces an embedding the Blob already has.
+             WHERE excluded.vector IS NOT NULL OR image_embeddings.vector IS NULL",
+            params![hash, model, dim, vector, error],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the Blob has an embedding from `model`.
+    pub fn has_embedding(&self, hash: &str, model: &str) -> Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM image_embeddings e JOIN blobs b ON b.id = e.blob_id
+                 WHERE b.hash = ?1 AND e.model = ?2 AND e.vector IS NOT NULL)",
+            params![hash, model],
+            |r| r.get(0),
+        )
+    }
+
+    /// How many image Blobs have an embedding from `model`, and how many
+    /// image Blobs there are.
+    pub fn embedding_counts(&self, model: &str) -> Result<(u32, u32)> {
+        self.conn.query_row(
+            "SELECT coalesce(sum(model = ?1 AND vector IS NOT NULL), 0), count(*) FROM image_embeddings",
+            [model],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
+    /// Visual Search: image Blobs with an embedding from `model` and a
+    /// Sighting passing the filters, most similar to `query` first.
+    pub fn visual_search(
+        &self,
+        query: &[f32],
+        model: &str,
+        filters: &SearchFilters,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Page<VisualResult>> {
+        let (clause, mut args) = filter_sql(filters);
+        args.insert(0, Value::Text(model.to_string()));
+        let sql = format!(
+            "SELECT b.hash, e.vector FROM image_embeddings e JOIN blobs b ON b.id = e.blob_id
+             WHERE e.model = ? AND e.vector IS NOT NULL
+               AND EXISTS (SELECT 1 FROM sightings s WHERE s.hash = b.hash AND {clause})
+             ORDER BY b.id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut ranked = Vec::new();
+        for row in rows {
+            let (hash, vector) = row?;
+            if let Some(score) = crate::visual::cosine(query, &decode_vector(&vector)) {
+                ranked.push((score, hash));
+            }
+        }
+        // Stable, so equal scores keep the Index's order.
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let more_rows = ranked.len() > (offset + limit) as usize;
+        let mut page = PageBuilder::new(offset);
+        for (score, hash) in ranked.into_iter().skip(offset as usize).take(limit as usize) {
+            if page.full {
+                break;
+            }
+            let result = self.card_for(&hash, filters)?.map(|(sighting, other_sightings)| VisualResult {
+                hash,
+                filename: sighting.filename.clone(),
+                score,
+                sighting,
+                other_sightings,
+            });
+            page.push(result);
+        }
+        Ok(page.finish(more_rows))
+    }
+
     /// Text Search: one result per Blob whose Sightings pass the filters,
     /// best match first, starting at `offset`. Stops early rather than let
     /// the page's JSON grow past [`MAX_REPLY_RESULTS_BYTES`].
@@ -780,18 +893,27 @@ impl Index {
         Ok(summary)
     }
 
-    fn result_for(&self, hit: Hit, filters: &SearchFilters) -> Result<Option<SearchResult>> {
-        let Some((id, newest)) = self.passing_sightings(&hit.hash, filters, 1, 0)?.pop() else {
+    /// What a result card shows of a Blob's Sightings: the newest passing
+    /// the filters, and how many others pass. `None` if none pass.
+    fn card_for(&self, hash: &str, filters: &SearchFilters) -> Result<Option<(SightingSummary, u32)>> {
+        let Some((id, newest)) = self.passing_sightings(hash, filters, 1, 0)?.pop() else {
             return Ok(None);
         };
         let sighting = self.with_folders(id, newest)?;
         let (clause, mut args) = filter_sql(filters);
-        args.insert(0, Value::Text(hit.hash.clone()));
+        args.insert(0, Value::Text(hash.to_string()));
         let total: u32 = self.conn.query_row(
             &format!("SELECT count(*) FROM sightings s WHERE s.hash = ? AND {clause}"),
             params_from_iter(args),
             |r| r.get(0),
         )?;
+        Ok(Some((sighting, total.saturating_sub(1))))
+    }
+
+    fn result_for(&self, hit: Hit, filters: &SearchFilters) -> Result<Option<SearchResult>> {
+        let Some((sighting, other_sightings)) = self.card_for(&hit.hash, filters)? else {
+            return Ok(None);
+        };
         Ok(Some(SearchResult {
             hash: hit.hash,
             filename: sighting.filename.clone(),
@@ -799,7 +921,7 @@ impl Index {
             method: hit.method,
             language: hit.language,
             sighting,
-            other_sightings: total.saturating_sub(1),
+            other_sightings,
         }))
     }
 }
@@ -938,7 +1060,8 @@ fn clean_up(conn: &Connection, account_key: &str, message_id: Option<&str>) -> R
     Ok(removed)
 }
 
-/// Of these Blobs, deletes those with no Sighting left, with their text.
+/// Of these Blobs, deletes those with no Sighting left, with their text and
+/// any image embedding.
 /// The others keep only the filenames of the Sightings they still have.
 fn delete_unsighted_blobs(conn: &Connection, hashes: &[String]) -> Result<Removed> {
     let mut removed = Removed::default();
@@ -956,6 +1079,7 @@ fn delete_unsighted_blobs(conn: &Connection, hashes: &[String]) -> Result<Remove
             .optional()?;
         let Some((id, state, staging)) = blob else { continue };
         conn.execute("DELETE FROM blob_text WHERE rowid = ?1", [id])?;
+        conn.execute("DELETE FROM image_embeddings WHERE blob_id = ?1", [id])?;
         conn.execute("DELETE FROM blobs WHERE id = ?1", [id])?;
         removed.blobs += 1;
         // An extracting Job owns its staging file and deletes it when it ends.
@@ -1005,4 +1129,12 @@ fn parse_state(s: &str) -> JobState {
         "indexed" => JobState::Indexed,
         _ => JobState::Failed,
     }
+}
+
+fn encode_vector(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn decode_vector(bytes: &[u8]) -> Vec<f32> {
+    bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }

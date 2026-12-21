@@ -321,7 +321,7 @@ fn the_size_limit_must_be_at_least_one_byte() {
 fn an_account_opts_in_to_encrypted_mail_by_its_key_and_others_are_untouched() {
     let mut h = Harness::new();
     let opt = |key: &str, on: bool| SettingsUpdate {
-        accounts: Some([(key.to_string(), AccountSettingsUpdate { encrypted_mail: Some(on) })].into()),
+        accounts: Some([(key.to_string(), AccountSettingsUpdate { encrypted_mail: Some(on), ..Default::default() })].into()),
         ..Default::default()
     };
 
@@ -331,7 +331,7 @@ fn an_account_opts_in_to_encrypted_mail_by_its_key_and_others_are_untouched() {
     h.restart();
 
     let accounts = h.settings().accounts;
-    assert_eq!(accounts.get(WORK), Some(&AccountSettings { encrypted_mail: true }));
+    assert_eq!(accounts.get(WORK), Some(&AccountSettings { encrypted_mail: true, new_mail: false }));
     assert!(!accounts.get("me@home.example/pop3").is_some_and(|a| a.encrypted_mail));
 }
 
@@ -339,7 +339,7 @@ fn an_account_opts_in_to_encrypted_mail_by_its_key_and_others_are_untouched() {
 fn an_update_that_leaves_out_accounts_keeps_their_opt_ins() {
     let h = Harness::new();
     h.update(SettingsUpdate {
-        accounts: Some([(WORK.to_string(), AccountSettingsUpdate { encrypted_mail: Some(true) })].into()),
+        accounts: Some([(WORK.to_string(), AccountSettingsUpdate { encrypted_mail: Some(true), ..Default::default() })].into()),
         ..Default::default()
     });
 
@@ -352,8 +352,51 @@ fn an_update_that_leaves_out_accounts_keeps_their_opt_ins() {
 fn an_empty_account_key_is_refused() {
     let h = Harness::new();
     let reply = h.update(SettingsUpdate {
-        accounts: Some([(String::new(), AccountSettingsUpdate { encrypted_mail: Some(true) })].into()),
+        accounts: Some([(String::new(), AccountSettingsUpdate { encrypted_mail: Some(true), ..Default::default() })].into()),
         ..Default::default()
     });
     assert!(matches!(reply, Reply::Error { code: ErrorCode::BadRequest, .. }), "{reply:?}");
+}
+
+#[test]
+fn indexing_new_mail_is_off_for_every_account_until_it_opts_in() {
+    let mut h = Harness::new();
+    // An Account with another opt-in on still has new mail off.
+    h.update(SettingsUpdate {
+        accounts: Some([(WORK.to_string(), AccountSettingsUpdate { encrypted_mail: Some(true), ..Default::default() })].into()),
+        ..Default::default()
+    });
+    assert!(!h.settings().accounts[WORK].new_mail);
+
+    h.update(SettingsUpdate {
+        accounts: Some([(WORK.to_string(), AccountSettingsUpdate { new_mail: Some(true), ..Default::default() })].into()),
+        ..Default::default()
+    });
+    h.restart();
+
+    let accounts = h.settings().accounts;
+    // The new mail opt-in is merged in, and the encrypted mail one kept.
+    assert_eq!(accounts.get(WORK), Some(&AccountSettings { encrypted_mail: true, new_mail: true }));
+    assert!(!accounts.get("me@home.example/pop3").is_some_and(|a| a.new_mail));
+}
+
+#[test]
+fn an_account_opts_out_of_new_mail_without_losing_its_other_opt_ins() {
+    let h = Harness::new();
+    let opt = |change: AccountSettingsUpdate| SettingsUpdate {
+        accounts: Some([(WORK.to_string(), change)].into()),
+        ..Default::default()
+    };
+    h.update(opt(AccountSettingsUpdate { encrypted_mail: Some(true), new_mail: Some(true) }));
+
+    h.update(opt(AccountSettingsUpdate { new_mail: Some(false), ..Default::default() }));
+
+    assert_eq!(h.settings().accounts[WORK], AccountSettings { encrypted_mail: true, new_mail: false });
+}
+
+#[test]
+fn settings_stored_before_the_new_mail_opt_in_existed_still_load() {
+    let settings: Settings =
+        serde_json::from_str(r#"{"accounts": {"al@example.com/imap": {"encrypted_mail": true}}}"#).unwrap();
+    assert_eq!(settings.accounts[WORK], AccountSettings { encrypted_mail: true, new_mail: false });
 }

@@ -8,7 +8,7 @@
  * `"smime-signed"` for an S/MIME message that is only signed (opaque
  * signed-data, which looks like encrypted mail but isn't). `folders` maps a
  * folder id to its MessageHeaders, which `list` hands out `pageSize` at a
- * time like Thunderbird's MessageList paging.
+ * time like Thunderbird's MessageList paging; `abortList` closes a list.
  *
  * Like Thunderbird, `listAttachments` and `getAttachmentFile` decrypt an
  * encrypted message without asking; `decrypted` records each message id they
@@ -55,6 +55,10 @@ export function fakeMessagesApi(store, { folders = {}, pageSize = 100 } = {}) {
       if (!rest) throw new Error(`no message list ${id}`);
       lists.delete(id);
       return page(rest);
+    },
+    async abortList(id) {
+      if (!lists.has(id)) throw new Error(`no message list ${id}`);
+      lists.delete(id);
     },
     async listAttachments(id) {
       decrypt(id);

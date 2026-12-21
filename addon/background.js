@@ -5,6 +5,7 @@
 import { connectDaemon } from "./core/daemon-client.js";
 import { createIndexer } from "./core/indexer.js";
 import { badgeFor, createJobActions, createStatusPoller } from "./core/jobs.js";
+import { createNewMailWatcher } from "./core/new-mail.js";
 import { createMessageOpener } from "./core/open-message.js";
 
 const NATIVE_HOST = "dochound";
@@ -154,6 +155,21 @@ browser.messages.onMoved.addListener((before, after) => {
 
 browser.action.onClicked.addListener(openSearchTab);
 
+// New mail, for each Account opted in. Thunderbird's default (no
+// monitorAllFolders) watches the Inbox and the ordinary folders that
+// filters file new mail into, but not Junk, Trash, Sent, Drafts and other
+// special folders: those don't hold newly received mail worth indexing.
+const newMail = createNewMailWatcher({
+  messages: browser.messages,
+  accounts: browser.accounts,
+  daemon: daemonApi,
+  indexer,
+  run: (action) => runIndexing("new mail", action),
+});
+browser.messages.onNewMailReceived.addListener((folder, list) => {
+  newMail.onNewMail(folder, list).catch((e) => console.warn("DocHound: cannot index new mail:", e.message));
+});
+
 /** Runs a request that may queue or start Jobs, then follows them on the badge. */
 async function thenFollowJobs(promise) {
   const reply = await promise;
@@ -172,6 +188,16 @@ browser.runtime.onMessage.addListener((message) => {
         offset: message.offset ?? 0,
         limit: message.limit ?? 20,
       });
+    case "visual_search":
+      return getDaemon().request({
+        op: "visual_search",
+        description: message.description,
+        filters: message.filters ?? {},
+        offset: message.offset ?? 0,
+        limit: message.limit ?? 20,
+      });
+    case "update_immich_settings":
+      return getDaemon().request({ op: "update_settings", immich: message.immich });
     case "open_message":
       return opener.open(message.sighting);
     case "list_sightings":

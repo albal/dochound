@@ -45,6 +45,8 @@ v1 targets Linux. The code also builds and its tests pass on macOS, for developm
 
 3. Select one or more messages with PDF or image (PNG, JPEG, WebP, TIFF) attachments, right-click and choose **Index with DocHound**, or right-click a folder (such as Gmail `[Gmail]/All Mail` or a label) and choose **Index folder**. Attachments the daemon already has are not sent again. Then click the DocHound toolbar button to open the search tab. **Open Message** on a result opens the email from whichever of its folders still holds it, finds it by a header search if it has moved, and forgets folders that no longer hold it.
 
+4. To index mail as it arrives, open **What to skip** in the search tab and tick the Account under **Index new mail as it arrives for** (the daemon setting `accounts: {"<account key>": {"new_mail": true}}`). It is off for every Account until turned on. New mail of an opted-in Account goes through the same Check Blob and skip rules as **Index folder**. The add-on listens with `messages.onNewMailReceived` in its default mode, which covers the Inbox and the ordinary folders that filters file new mail into, but not Junk, Trash, Sent, Drafts or other special folders. A burst of new mail reads the settings from the daemon once, so each burst (not each message) contacts the daemon, even when no Account has opted in.
+
 The shim starts `dochound-daemon` (from the same directory) when it isn't already running. The daemon keeps its Index in `$XDG_DATA_HOME/dochound` (default `~/.local/share/dochound`; on macOS `~/Library/Application Support/dochound` unless `XDG_DATA_HOME` is set) and logs to `daemon.log` there. Its socket is `$XDG_RUNTIME_DIR/dochound/daemon.sock`, or `daemon.sock` in the data directory when `XDG_RUNTIME_DIR` isn't set. Set `DOCHOUND_DAEMON` to start a different daemon binary.
 
 ## Extraction
@@ -81,6 +83,12 @@ The Index only holds mail that is still there. A Sighting with no Locations left
 - `reconcile_message {account, message_id, folder, part_names}`: after indexing a message, the parts it now has Sightings for; its Sightings for other parts lose the folder. This is how an encrypted message's Skipped Sighting for its encrypted part gives way to its decrypted Attachments once the Account opts in, and the other way round if it opts out.
 
 The add-on deletes a message's Location on `messages.onDeleted` (a permanent delete) and moves it on `messages.onMoved`. Deleting to Trash arrives as a move, so a move into a folder whose `specialUse` includes `trash` removes the Location instead. **Index folder** is also the Re-index: it indexes every message again under the current settings, ending each with `reconcile_message`, then sends `reconcile_folder` with every Message-ID it saw, so messages deleted or moved while Thunderbird was closed disappear from search. A Re-index stopped by losing the native host does not reconcile.
+
+## Visual Search
+
+With a local [Immich](https://immich.app) machine-learning service, the search tab's **Visual** mode finds images by describing them. It is off by default. Switch it on under **Immich settings** in the search tab, or with `{"op": "update_settings", "immich": {"enabled": true, "endpoint": "http://127.0.0.1:3003", "model": "ViT-B-16-SigLIP2__webli"}}`. The endpoint must be `http://` to a loopback address. Immich ML loads whichever CLIP model a request names, so set `model` to the one your Immich server uses (new installs use `ViT-B-16-SigLIP2__webli`, and older ones `ViT-B-32__openai`) and it is already downloaded.
+
+While an image Blob's Job runs, the daemon sends its bytes to Immich and stores the image embedding with the model name. `{"op": "visual_search", "description": "receipt on wooden table"}` embeds the description and ranks image Blobs by cosine similarity, using only embeddings from the current model. It takes the same filters and paging as Text Search. Status's `visual` says whether Visual Search is `disabled`, `available` or `unavailable` (with the error), and how many images have an embedding. If Immich is down, or replies in a format DocHound doesn't know, Visual Search fails with `visual_unavailable`, and indexing and Text Search carry on. Immich is reached only through the `Embedder` trait in `crates/daemon/src/visual.rs`; the HTTP adapter is `crates/daemon/src/immich.rs`.
 
 ## Installing on Linux
 

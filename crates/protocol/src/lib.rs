@@ -45,6 +45,7 @@ pub enum Request {
     ReconcileFolder(ReconcileFolder),
     ReconcileMessage(ReconcileMessage),
     TextSearch(TextSearch),
+    VisualSearch(VisualSearch),
     ListSightings(ListSightings),
     /// Settings: replies with the current [`Settings`].
     GetSettings,
@@ -78,6 +79,8 @@ pub struct Settings {
     pub concurrency: u32,
     /// When true no new Job starts; Jobs already extracting finish.
     pub paused: bool,
+    /// The local Immich machine-learning service used for Visual Search.
+    pub immich: ImmichSettings,
     /// Attachments larger than this many bytes are Skipped Sightings
     /// ([`SkipReason::TooLarge`]); the add-on never reads their bytes.
     pub max_attachment_size: u64,
@@ -96,14 +99,17 @@ pub struct Settings {
 
 /// One Account's opt-ins, all off by default.
 ///
-/// Later per-Account opt-ins (such as indexing new mail) are added here,
-/// each with a serde default so stored settings still load.
+/// Each opt-in has a serde default, so settings stored before it existed
+/// still load.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccountSettings {
     /// Index Attachments of S/MIME and PGP encrypted messages. Off, they are
     /// Skipped Sightings ([`SkipReason::Encrypted`]) and never decrypted.
     pub encrypted_mail: bool,
+    /// Index new mail as it arrives in this Account, through the same path
+    /// (Check Blob and the skip rules) as indexing by hand.
+    pub new_mail: bool,
 }
 
 /// The opt-ins of one Account to change; fields left out keep their value.
@@ -111,6 +117,7 @@ pub struct AccountSettings {
 #[serde(default)]
 pub struct AccountSettingsUpdate {
     pub encrypted_mail: Option<bool>,
+    pub new_mail: Option<bool>,
 }
 
 impl Default for Settings {
@@ -122,6 +129,7 @@ impl Default for Settings {
             ocr_page_cap: 200,
             concurrency: 2,
             paused: false,
+            immich: ImmichSettings::default(),
             max_attachment_size: DEFAULT_MAX_ATTACHMENT_SIZE,
             file_types_allowed: Vec::new(),
             file_types_denied: Vec::new(),
@@ -130,6 +138,46 @@ impl Default for Settings {
     }
 }
 
+/// Where Visual Search gets its embeddings: a local Immich ML service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImmichSettings {
+    /// Visual Search is off until the user switches it on.
+    pub enabled: bool,
+    /// Base URL of the Immich ML service. Only a loopback address is
+    /// accepted: `http://127.0.0.1:3003`, `http://[::1]:3003` or
+    /// `http://localhost:3003`.
+    pub endpoint: String,
+    /// The CLIP model Immich runs, such as `ViT-B-16-SigLIP2__webli`. Immich
+    /// ML loads whichever model each request names, so use the one your
+    /// Immich server is set to and it is already downloaded.
+    pub model: String,
+}
+
+/// Immich's default for new installs; older installs keep `ViT-B-32__openai`.
+pub const DEFAULT_IMMICH_MODEL: &str = "ViT-B-16-SigLIP2__webli";
+
+/// Immich ML listens on port 3003 by default.
+pub const DEFAULT_IMMICH_ENDPOINT: &str = "http://127.0.0.1:3003";
+
+impl Default for ImmichSettings {
+    fn default() -> Self {
+        ImmichSettings {
+            enabled: false,
+            endpoint: DEFAULT_IMMICH_ENDPOINT.into(),
+            model: DEFAULT_IMMICH_MODEL.into(),
+        }
+    }
+}
+
+/// The Immich settings to change; fields left out keep their value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImmichUpdate {
+    pub enabled: Option<bool>,
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+}
 /// The default [`Settings::max_attachment_size`]: 50 MiB.
 pub const DEFAULT_MAX_ATTACHMENT_SIZE: u64 = 50 * 1024 * 1024;
 
@@ -143,6 +191,7 @@ pub struct SettingsUpdate {
     pub ocr_page_cap: Option<u32>,
     pub concurrency: Option<u32>,
     pub paused: Option<bool>,
+    pub immich: Option<ImmichUpdate>,
     pub max_attachment_size: Option<u64>,
     pub file_types_allowed: Option<Vec<String>>,
     pub file_types_denied: Option<Vec<String>>,
@@ -422,6 +471,36 @@ pub struct SearchFilters {
     pub folder: Option<String>,
 }
 
+/// Visual Search: image Blobs ranked by cosine similarity between their
+/// image embedding and the text embedding of `description`, best first.
+/// Only embeddings from the model in the settings count. It is a separate
+/// mode from Text Search, with its own ranking: Blobs that are not images,
+/// or have no embedding, are never results.
+///
+/// Fails with [`ErrorCode::VisualUnavailable`] when Visual Search is off or
+/// Immich cannot be reached.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualSearch {
+    pub description: String,
+    #[serde(default)]
+    pub filters: SearchFilters,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+}
+
+impl Default for VisualSearch {
+    fn default() -> Self {
+        VisualSearch {
+            description: String::new(),
+            filters: SearchFilters::default(),
+            offset: 0,
+            limit: default_limit(),
+        }
+    }
+}
+
 /// List Sightings: the Sightings of one Blob that pass the filters, newest
 /// first, a page at a time. The first is the one a search result shows, so
 /// "also in N other messages" lists from `offset: 1`.
@@ -502,6 +581,13 @@ pub enum Reply {
         #[serde(default)]
         next_offset: Option<u32>,
     },
+    /// The answer to Visual Search.
+    VisualResults {
+        results: Vec<VisualResult>,
+        has_more: bool,
+        #[serde(default)]
+        next_offset: Option<u32>,
+    },
     /// The answer to List Sightings.
     Sightings {
         sightings: Vec<SightingSummary>,
@@ -518,6 +604,10 @@ pub enum Reply {
         /// The most recently failed Jobs, newest first (at most
         /// [`RECENT_ERRORS`]).
         recent_errors: Vec<JobError>,
+        /// Whether Visual Search can be used, and how many images have an
+        /// embedding from the current model.
+        #[serde(default)]
+        visual: VisualStatus,
         /// Skipped Sightings by reason, separate from the Job counts:
         /// skipping is never a Job state.
         #[serde(default)]
@@ -547,6 +637,39 @@ pub enum ErrorCode {
     Unavailable,
     /// The Blob's Job is extracting; try again once it has finished.
     Busy,
+    /// Visual Search is off, or Immich cannot be reached or doesn't reply
+    /// as expected. Text Search is unaffected.
+    VisualUnavailable,
+}
+
+/// Visual Search as Status reports it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VisualStatus {
+    pub state: VisualState,
+    /// The model in the settings: the one Visual Search uses.
+    #[serde(default)]
+    pub model: String,
+    /// Why Visual Search is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Image Blobs with an embedding from `model`.
+    #[serde(default)]
+    pub embedded: u32,
+    /// Every image Blob the daemon has had the bytes of.
+    #[serde(default)]
+    pub images: u32,
+    // Ticket #12 adds the progress of a rebuild after a model change here.
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualState {
+    /// Switched off in the settings.
+    #[default]
+    Disabled,
+    Available,
+    /// Switched on, but Immich can't be reached or doesn't reply as expected.
+    Unavailable,
 }
 
 /// How many failed Jobs Status lists.
@@ -599,6 +722,20 @@ pub struct SearchResult {
     /// OCR languages used, such as `eng+deu`; `None` when no OCR ran.
     #[serde(default)]
     pub language: Option<String>,
+    /// The newest Sighting of the Blob that passes the filters.
+    pub sighting: SightingSummary,
+    /// How many other Sightings of the Blob pass the filters.
+    pub other_sightings: u32,
+}
+
+/// One Visual Search result: one per image Blob.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualResult {
+    pub hash: String,
+    pub filename: String,
+    /// Cosine similarity of the image to the description, from -1 to 1.
+    /// Only the order means much: CLIP models score good matches low.
+    pub score: f32,
     /// The newest Sighting of the Blob that passes the filters.
     pub sighting: SightingSummary,
     /// How many other Sightings of the Blob pass the filters.

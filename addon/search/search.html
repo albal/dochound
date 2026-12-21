@@ -8,6 +8,10 @@
 </head>
 <body>
   <form id="search-form" role="search">
+    <span id="modes" role="radiogroup" aria-label="Search mode">
+      <label><input type="radio" name="mode" value="text" checked> Text</label>
+      <label title="Find images by describing them, using your local Immich ML"><input type="radio" name="mode" value="visual" id="mode-visual" disabled> Visual</label>
+    </span>
     <input id="query" type="search" placeholder="Search attachment text and filenames" autofocus required>
     <button type="submit">Search</button>
     <fieldset id="filters">
@@ -48,12 +52,29 @@
         <label>Never these types <input id="types-denied" type="text" placeholder="none"></label>
         <button type="submit">Save</button>
         <p class="hint" id="types-hint"></p>
+        <fieldset id="new-mail-accounts">
+          <legend>Index new mail as it arrives for</legend>
+          <p class="hint">Off for every account until you turn it on. Covers the Inbox and ordinary folders new mail is filed into, not Junk, Trash, Sent, Drafts or other special folders.</p>
+        </fieldset>
         <fieldset id="encrypted-accounts">
           <legend>Index S/MIME and PGP encrypted mail for</legend>
           <p class="hint">Off, encrypted messages are skipped and never decrypted. On, their attachments' text is stored unencrypted in the local Index. Inline PGP is not recognised as encrypted.</p>
         </fieldset>
         <p class="hint">New settings apply the next time a message is indexed.</p>
         <p id="skip-settings-status" role="status"></p>
+      </form>
+    </details>
+  </section>
+  <section id="visual" aria-label="Visual Search">
+    <p id="visual-status" role="status"></p>
+    <details id="immich-settings">
+      <summary>Immich settings</summary>
+      <form id="immich-form">
+        <label><input id="immich-enabled" type="checkbox"> Use Visual Search</label>
+        <label>Immich ML endpoint <input id="immich-endpoint" type="url" placeholder="http://127.0.0.1:3003" required></label>
+        <label title="Use the CLIP model your Immich server is set to, so it is already downloaded">Model <input id="immich-model" type="text" placeholder="ViT-B-16-SigLIP2__webli" required></label>
+        <button type="submit">Save</button>
+        <span id="immich-error" role="alert"></span>
       </form>
     </details>
   </section>
