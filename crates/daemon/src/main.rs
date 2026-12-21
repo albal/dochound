@@ -2,9 +2,15 @@
 //!
 //! Normally started by the shim (detached in its own session). It can also be
 //! run by hand, or by an optional systemd user service.
+//!
+//! It exits once no Job is extracting or waiting to start and no client has
+//! been connected for [`IDLE_EXIT_AFTER`]. `--no-idle-exit` keeps it running,
+//! for a systemd user service.
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use dochound_daemon::server::Server;
 use dochound_daemon::Daemon;
@@ -17,7 +23,8 @@ fn main() -> ExitCode {
         eprintln!("dochound-daemon: cannot work out the data directory (set HOME or XDG_DATA_HOME)");
         return ExitCode::FAILURE;
     };
-    let server = match Server::bind(&paths) {
+    let stay = std::env::args().any(|a| a == "--no-idle-exit");
+    let server = match bind(&paths) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
             eprintln!("dochound-daemon: another daemon is already running");
@@ -36,10 +43,28 @@ fn main() -> ExitCode {
         }
     };
     eprintln!("dochound-daemon: listening on {}", paths.socket.display());
-    // TODO(#5): exit once the Job queue is empty and no client is connected.
-    if let Err(e) = server.run(daemon) {
+    let served = if stay { server.run(daemon) } else { server.run_until_idle(daemon, IDLE_EXIT_AFTER) };
+    if let Err(e) = served {
         eprintln!("dochound-daemon: {e}");
         return ExitCode::FAILURE;
     }
+    eprintln!("dochound-daemon: idle, exiting");
     ExitCode::SUCCESS
+}
+
+/// How long the daemon waits, idle and with no client, before exiting.
+const IDLE_EXIT_AFTER: Duration = Duration::from_secs(30);
+
+/// Binds the socket. A daemon that has just decided to exit may still hold
+/// the lock for a moment, so wait briefly for it before giving up.
+fn bind(paths: &Paths) -> std::io::Result<Server> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match Server::bind(paths) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                sleep(Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
 }
