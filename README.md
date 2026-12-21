@@ -75,7 +75,7 @@ All of these are daemon settings, changed in the search tab under **What to skip
 
 ## Clean-up and Re-index
 
-The Index only holds mail that is still there. A Sighting with no Locations left is deleted, and a Blob with no Sightings left is deleted with its text; a queued Job of such a Blob is dropped with its staging file, and one already extracting finishes with its outcome discarded. The daemon operations:
+The Index only holds mail that is still there. A Sighting with no Locations left is deleted, and a Blob with no Sightings left is deleted with its text and any image embedding; a queued Job of such a Blob is dropped with its staging file, and one already extracting finishes with its outcome discarded. The daemon operations:
 
 - `remove_location {account, message_id, folder}`: the message left the folder. Replies `location_removed` with how many `locations`, `sightings` and `blobs` went.
 - `move_location {account, message_id, folder, to_folder, to_account?}`: the message's Sightings swap one folder for another (and Account, if given). No duplicate Sighting, no bytes sent. Replies `location_moved {sightings}`.
