@@ -153,10 +153,11 @@ export function createIndexer({ messages, accounts, daemon }) {
    * Indexes every message in a MessageList (such as the selected messages),
    * draining all its pages. A message that fails is reported under its
    * Message-ID and the rest carry on; losing the native host stops the run.
+   * Pass the daemon's `settings` when the caller has already read them;
+   * otherwise they are read once, when there is a message to index.
    */
-  async function indexList(list) {
+  async function indexList(list, { settings = null } = {}) {
     const total = { messages: 0, sightings: 0, skipped: 0, uploaded: 0, indexed: 0, failed: [] };
-    let settings = null;
     for await (const header of allMessages(messages, list)) {
       total.messages++;
       try {
