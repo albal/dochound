@@ -1,0 +1,64 @@
+# .deb and .rpm packages, built with nFPM (https://nfpm.goreleaser.com) by
+# packaging/linux/build-packages.sh, which sets DOCHOUND_VERSION and
+# DOCHOUND_ARCH and generates target/packaging/dochound.json. Paths are
+# relative to the repository root.
+name: dochound
+arch: ${DOCHOUND_ARCH}
+platform: linux
+version: ${DOCHOUND_VERSION}
+release: 1
+section: mail
+priority: optional
+maintainer: Al West <albal@users.noreply.github.com>
+description: |
+  Searchable text of email attachments in Thunderbird, kept on your machine.
+  The native messaging host and daemon for the DocHound Thunderbird add-on.
+vendor: DocHound
+homepage: https://github.com/albal/dochound
+license: MIT
+
+depends:
+  - poppler-utils
+recommends:
+  - ocrmypdf
+overrides:
+  deb:
+    recommends:
+      - ocrmypdf
+      - tesseract-ocr
+  rpm:
+    recommends:
+      - ocrmypdf
+      - tesseract
+
+contents:
+  - src: target/release/dochound-shim
+    dst: /usr/lib/dochound/dochound-shim
+    file_info: { mode: 0755 }
+  - src: target/release/dochound-daemon
+    dst: /usr/lib/dochound/dochound-daemon
+    file_info: { mode: 0755 }
+  - dst: /usr/lib/dochound
+    type: dir
+    file_info: { mode: 0755 }
+  - src: packaging/linux/dochound-setup
+    dst: /usr/bin/dochound-setup
+    file_info: { mode: 0755 }
+  - src: packaging/linux/dochound.service
+    dst: /usr/lib/systemd/user/dochound.service
+    file_info: { mode: 0644 }
+
+  # The host manifest. Thunderbird reads one system folder, fixed when it was
+  # built: /usr/lib/mozilla on Debian, Ubuntu and Mozilla's own builds,
+  # /usr/lib64/mozilla on Fedora-family builds. The WebExtensions portal and
+  # xdg-native-messaging-proxy (Snap and Flatpak Thunderbird) read both.
+  - src: target/packaging/dochound.json
+    dst: /usr/lib/mozilla/native-messaging-hosts/dochound.json
+    file_info: { mode: 0644 }
+  - src: target/packaging/dochound.json
+    dst: /usr/lib64/mozilla/native-messaging-hosts/dochound.json
+    file_info: { mode: 0644 }
+    packager: rpm
+
+scripts:
+  postinstall: packaging/linux/postinstall.sh

@@ -1,0 +1,21 @@
+[package]
+name = "dochound-daemon"
+description = "DocHound daemon: owns the Index, extraction and the request protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+dochound-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+hex.workspace = true
+nix.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

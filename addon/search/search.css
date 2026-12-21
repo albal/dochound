@@ -1,0 +1,38 @@
+body { font: 14px/1.4 system-ui, sans-serif; margin: 1.5rem auto; max-width: 52rem; padding: 0 1rem; }
+form { display: flex; flex-wrap: wrap; gap: .5rem; }
+#query { flex: 1; font-size: 1rem; padding: .4rem .6rem; }
+#status { color: GrayText; min-height: 1.4em; }
+#results { list-style: none; padding: 0; }
+.card { border: 1px solid #c8ccd2; border-radius: 6px; padding: .75rem 1rem; margin-bottom: .75rem; }
+.card-head, .card-foot { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+.filename { font-weight: 600; }
+.method, .message { color: GrayText; font-size: .9em; }
+.snippet { white-space: pre-wrap; margin: .5rem 0; }
+mark { background: #ffe08a; color: inherit; }
+#filters { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: .5rem 1rem; border: 1px solid #c8ccd2; border-radius: 6px; }
+#filters label { display: flex; gap: .3rem; align-items: baseline; }
+.others summary { cursor: pointer; color: GrayText; font-size: .9em; }
+.others-list { padding-left: 1.2rem; }
+.others-list li { display: flex; gap: .75rem; align-items: baseline; margin: .25rem 0; }
+.folders { color: GrayText; font-size: .85em; flex: 1; }
+#more { display: block; margin: 0 auto 2rem; }
+#jobs { border: 1px solid #c8ccd2; border-radius: 6px; padding: .5rem 1rem; margin: 1rem 0; }
+#jobs p { margin: .25rem 0; }
+.job-controls { display: flex; gap: 1rem; align-items: center; }
+#concurrency { width: 4em; }
+#error-list { padding-left: 1.2rem; }
+.failed-job { margin: .4rem 0; }
+.failed-job .filename { font-weight: 600; margin-right: .5rem; }
+.failed-job .error { color: GrayText; margin-right: .5rem; }
+.actions { display: flex; gap: .5rem; }
+#modes { display: flex; gap: .5rem; align-items: center; }
+#visual { border: 1px solid #c8ccd2; border-radius: 6px; padding: .5rem 1rem; margin: 1rem 0; }
+#visual p { margin: .25rem 0; }
+#immich-form { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: baseline; margin-top: .5rem; }
+#immich-endpoint, #immich-model { width: 16em; }
+#immich-error { color: #c5221f; }
+#skip-form { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: baseline; margin: .5rem 0; }
+#skip-form .hint, #skip-form fieldset, #skip-settings-status { flex-basis: 100%; }
+#max-size { width: 6em; }
+.hint { color: GrayText; font-size: .9em; margin: .25rem 0; }
+#encrypted-accounts label, #new-mail-accounts label { display: block; }

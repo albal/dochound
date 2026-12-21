@@ -1,0 +1,84 @@
+name: Release packages
+
+# Builds the .deb, .rpm and tarball for each architecture with
+# packaging/linux/build-packages.sh and attaches them to the GitHub release.
+on:
+  release:
+    types: [published]
+  # Build only, to check changes to the packaging before a release needs it.
+  pull_request:
+    paths:
+      - packaging/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/release.yml
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the packages to (leave empty to only build)
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  NFPM_VERSION: "2.49.2"
+
+jobs:
+  packages:
+    name: Linux packages (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+
+      - name: Check the tag matches the workspace version
+        if: github.event_name == 'release' || inputs.tag != ''
+        run: |
+          tag='${{ github.event.release.tag_name || inputs.tag }}'
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "${tag#v}" != "$version" ]; then
+            echo "::error::tag $tag does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.arch }}
+
+      - name: Install nFPM
+        run: |
+          curl -fsSL -o nfpm.deb \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_${{ matrix.arch }}.deb"
+          sudo dpkg -i nfpm.deb
+          nfpm --version
+
+      - name: Build packages
+        run: |
+          cargo build --release --workspace --locked
+          packaging/linux/build-packages.sh --skip-build
+
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS-${{ matrix.arch }}.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dochound-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: github.event_name == 'release' || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload '${{ github.event.release.tag_name || inputs.tag }}' dist/* --clobber
