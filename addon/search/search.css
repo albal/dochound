@@ -1,5 +1,5 @@
 body { font: 14px/1.4 system-ui, sans-serif; margin: 1.5rem auto; max-width: 52rem; padding: 0 1rem; }
-form { display: flex; gap: .5rem; }
+form { display: flex; flex-wrap: wrap; gap: .5rem; }
 #query { flex: 1; font-size: 1rem; padding: .4rem .6rem; }
 #status { color: GrayText; min-height: 1.4em; }
 #results { list-style: none; padding: 0; }
@@ -9,3 +9,10 @@ form { display: flex; gap: .5rem; }
 .method, .message { color: GrayText; font-size: .9em; }
 .snippet { white-space: pre-wrap; margin: .5rem 0; }
 mark { background: #ffe08a; color: inherit; }
+#filters { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: .5rem 1rem; border: 1px solid #c8ccd2; border-radius: 6px; }
+#filters label { display: flex; gap: .3rem; align-items: baseline; }
+.others summary { cursor: pointer; color: GrayText; font-size: .9em; }
+.others-list { padding-left: 1.2rem; }
+.others-list li { display: flex; gap: .75rem; align-items: baseline; margin: .25rem 0; }
+.folders { color: GrayText; font-size: .85em; flex: 1; }
+#more { display: block; margin: 0 auto 2rem; }
