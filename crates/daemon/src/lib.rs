@@ -18,7 +18,7 @@ pub mod extract;
 pub mod index;
 pub mod server;
 
-use extract::{Extractor, Pipeline};
+use extract::{ExtractOptions, Extractor, Pipeline};
 use index::Index;
 
 pub struct Daemon {
@@ -104,12 +104,12 @@ impl Daemon {
             index.set_job_state(&u.hash, JobState::Extracting).map_err(internal)?;
         }
 
-        let outcome = self.extractor.extract(&staged.0, &u.mime);
+        let outcome = self.extractor.extract(&staged.0, &u.mime, &ExtractOptions::default());
         let mut index = self.index();
         match outcome {
             Ok(x) => {
                 index
-                    .store_text(&u.hash, &x.method, &x.text, now_ms())
+                    .store_text(&u.hash, &x.method, x.language.as_deref(), &x.text, now_ms())
                     .map_err(internal)?;
                 Ok(Reply::BlobUploaded { job: JobState::Indexed, error: None })
             }

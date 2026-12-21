@@ -179,12 +179,20 @@ impl Index {
     }
 
     /// Stores extracted text and marks the Job indexed.
-    pub fn store_text(&mut self, hash: &str, method: &str, text: &str, now_ms: i64) -> Result<()> {
+    pub fn store_text(
+        &mut self,
+        hash: &str,
+        method: &str,
+        language: Option<&str>,
+        text: &str,
+        now_ms: i64,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE blobs SET job_state = 'indexed', error = NULL, method = ?2, indexed_at = ?3
+            "UPDATE blobs SET job_state = 'indexed', error = NULL, method = ?2, language = ?3,
+                 indexed_at = ?4
              WHERE hash = ?1",
-            params![hash, method, now_ms],
+            params![hash, method, language, now_ms],
         )?;
         let id: i64 = tx.query_row("SELECT id FROM blobs WHERE hash = ?1", [hash], |r| r.get(0))?;
         tx.execute("DELETE FROM blob_text WHERE rowid = ?1", [id])?;
