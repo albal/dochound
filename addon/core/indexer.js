@@ -10,6 +10,7 @@
 
 import { sha256Hex, toBase64 } from "./bytes.js";
 import { DaemonError } from "./daemon-client.js";
+import { messageIdOf } from "./message-id.js";
 
 /** Raw bytes per Upload Blob chunk (about 683 KB once base64-encoded). */
 export const CHUNK_SIZE = 512 * 1024;
@@ -75,6 +76,7 @@ export function createIndexer({ messages, accounts, daemon }) {
   async function indexMessage(header) {
     const account = await accountFor(header.folder.accountId);
     const attachments = (await messages.listAttachments(header.id)).filter(isSupported);
+    const { message_id, synthetic } = await messageIdOf(header);
     const summary = { sightings: 0, uploaded: 0, indexed: 0, failed: [] };
 
     for (const attachment of attachments) {
@@ -86,9 +88,8 @@ export function createIndexer({ messages, accounts, daemon }) {
         await daemon.request({
           op: "record_sighting",
           account,
-          // TODO(#8): Synthetic Message-ID when Thunderbird made one up ("md5:…").
-          message_id: header.headerMessageId,
-          synthetic: false,
+          message_id,
+          synthetic,
           part_name: attachment.partName,
           hash,
           filename: attachment.name,
