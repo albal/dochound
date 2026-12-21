@@ -4,6 +4,7 @@
 
 import { connectDaemon } from "./core/daemon-client.js";
 import { createIndexer } from "./core/indexer.js";
+import { badgeFor, createJobActions, createStatusPoller } from "./core/jobs.js";
 
 const NATIVE_HOST = "dochound";
 const MENU_INDEX = "dochound-index";
@@ -20,10 +21,35 @@ function getDaemon() {
   return daemon;
 }
 
+const daemonApi = { request: (body) => getDaemon().request(body) };
+
 const indexer = createIndexer({
   messages: browser.messages,
   accounts: browser.accounts,
-  daemon: { request: (body) => getDaemon().request(body) },
+  daemon: daemonApi,
+});
+
+const jobActions = createJobActions({
+  messages: browser.messages,
+  accounts: browser.accounts,
+  daemon: daemonApi,
+});
+
+/** Shows Status on the toolbar badge and passes it to any open search tab. */
+async function showStatus(status) {
+  const { text, title } = badgeFor(status);
+  await browser.action.setBadgeText({ text });
+  await browser.action.setTitle({ title });
+  await browser.action.setBadgeBackgroundColor({ color: text === "!" ? "#c5221f" : "#3367d6" });
+  browser.runtime.sendMessage({ type: "status", status }).catch(() => {
+    // No search tab is open.
+  });
+}
+
+const statusPoller = createStatusPoller({
+  daemon: daemonApi,
+  onStatus: (status) => showStatus(status).catch((e) => console.warn("DocHound: badge:", e)),
+  onError: (e) => console.warn("DocHound: cannot read the daemon's status:", e.message),
 });
 
 /**
@@ -48,13 +74,12 @@ async function indexAndReport(what, action) {
     return;
   }
   for (const f of total.failed) console.warn(`DocHound: ${f.filename}: ${f.error}`);
-  // TODO(#5): replace with the status badge driven by Job counts.
-  await browser.action.setBadgeText({ text: total.failed.length ? "!" : "" });
-  await browser.action.setTitle({
-    title: `DocHound: ${what}: ${total.indexed} of ${total.sightings} attachments indexed ` +
-      `from ${total.messages} messages, ${total.uploaded} sent` +
-      (total.failed.length ? `, ${total.failed.length} failed (see the error console)` : ""),
-  });
+  console.info(
+    `DocHound: ${what}: ${total.sightings} attachments in ${total.messages} messages, ` +
+      `${total.uploaded} sent for extraction, ${total.failed.length} could not be read`,
+  );
+  // The badge now follows the Jobs this queued.
+  await statusPoller.kick();
 }
 
 function openSearchTab() {
@@ -65,6 +90,9 @@ browser.runtime.onInstalled.addListener(() => {
   browser.menus.create({ id: MENU_INDEX, title: "Index with DocHound", contexts: ["message_list"] });
   browser.menus.create({ id: MENU_INDEX_FOLDER, title: "Index folder", contexts: ["folder_pane"] });
 });
+
+// Show Jobs a daemon kept working on while Thunderbird was closed.
+browser.runtime.onStartup.addListener(() => statusPoller.kick());
 
 /** Folders that hold their own messages; virtual, unified and tag folders only mirror others. */
 function isRealFolder(folder) {
@@ -84,15 +112,40 @@ browser.menus.onClicked.addListener((info) => {
 
 browser.action.onClicked.addListener(openSearchTab);
 
+/** Runs a request that may queue or start Jobs, then follows them on the badge. */
+async function thenFollowJobs(promise) {
+  const reply = await promise;
+  statusPoller.kick();
+  return reply;
+}
+
 // Requests from the search page.
 browser.runtime.onMessage.addListener((message) => {
-  if (message?.type === "text_search") {
-    return getDaemon().request({
-      op: "text_search",
-      query: message.query,
-      offset: message.offset ?? 0,
-      limit: message.limit ?? 20,
-    });
+  switch (message?.type) {
+    case "text_search":
+      return getDaemon().request({
+        op: "text_search",
+        query: message.query,
+        offset: message.offset ?? 0,
+        limit: message.limit ?? 20,
+      });
+    case "status":
+      return getDaemon().request({ op: "status" }).then((status) => {
+        if (status.jobs.queued || status.jobs.extracting) statusPoller.kick();
+        return status;
+      });
+    case "get_settings":
+      return getDaemon().request({ op: "get_settings" });
+    case "update_jobs_settings":
+      // Only the Job queue settings are changed from the search tab.
+      return thenFollowJobs(
+        getDaemon().request({ op: "update_settings", paused: message.paused, concurrency: message.concurrency }),
+      );
+    case "retry_job":
+      return thenFollowJobs(jobActions.resend(message.target, { forceOcr: false }));
+    case "reextract":
+      return thenFollowJobs(jobActions.resend(message.target, { forceOcr: true }));
+    default:
+      return undefined;
   }
-  return undefined;
 });

@@ -9,3 +9,12 @@ form { display: flex; gap: .5rem; }
 .method, .message { color: GrayText; font-size: .9em; }
 .snippet { white-space: pre-wrap; margin: .5rem 0; }
 mark { background: #ffe08a; color: inherit; }
+#jobs { border: 1px solid #c8ccd2; border-radius: 6px; padding: .5rem 1rem; margin: 1rem 0; }
+#jobs p { margin: .25rem 0; }
+.job-controls { display: flex; gap: 1rem; align-items: center; }
+#concurrency { width: 4em; }
+#error-list { padding-left: 1.2rem; }
+.failed-job { margin: .4rem 0; }
+.failed-job .filename { font-weight: 600; margin-right: .5rem; }
+.failed-job .error { color: GrayText; margin-right: .5rem; }
+.actions { display: flex; gap: .5rem; }

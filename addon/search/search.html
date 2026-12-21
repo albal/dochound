@@ -11,6 +11,17 @@
     <input id="query" type="search" placeholder="Search attachment text and filenames" autofocus required>
     <button type="submit">Search</button>
   </form>
+  <section id="jobs" aria-label="Indexing">
+    <p id="job-counts" role="status">Indexing status not loaded yet.</p>
+    <div class="job-controls">
+      <button type="button" id="pause">Pause indexing</button>
+      <label>Jobs at once <input id="concurrency" type="number" min="1" max="16" step="1"></label>
+    </div>
+    <details id="failed-jobs" hidden>
+      <summary>Failed Jobs</summary>
+      <ul id="error-list"></ul>
+    </details>
+  </section>
   <p id="status" role="status"></p>
   <ol id="results"></ol>
   <template id="result-card">
@@ -22,8 +33,18 @@
       <p class="snippet"></p>
       <div class="card-foot">
         <span class="message"></span>
-        <button type="button" class="open">Open Message</button>
+        <span class="actions">
+          <button type="button" class="reextract" title="Extract this attachment's text again, OCR'ing every page">Re-extract with forced OCR</button>
+          <button type="button" class="open">Open Message</button>
+        </span>
       </div>
+    </li>
+  </template>
+  <template id="error-item">
+    <li class="failed-job">
+      <span class="filename"></span>
+      <span class="error"></span>
+      <button type="button" class="retry">Retry</button>
     </li>
   </template>
 </body>
