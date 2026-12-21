@@ -4,7 +4,7 @@ use std::path::Path;
 
 use dochound_protocol::{
     Account, JobCounts, JobError, JobState, RecordSighting, SearchFilters, SearchResult,
-    SightingSummary, SkipReason, SkippedCounts, MATCH_END, MATCH_START, MAX_REPLY_RESULTS_BYTES,
+    SightingSummary, SkipReason, SkippedCounts, SkippedSighting, MATCH_END, MATCH_START, MAX_REPLY_RESULTS_BYTES,
 };
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -74,6 +74,25 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 ";
 
+/// Reconcile folder sessions, for Message-IDs sent in batches. Temporary:
+/// a session does not outlive the daemon.
+const RECONCILE_SCHEMA: &str = "
+CREATE TEMP TABLE IF NOT EXISTS reconcile_sessions (
+    id          INTEGER PRIMARY KEY,
+    account_key TEXT NOT NULL,
+    folder      TEXT NOT NULL,
+    started_at  INTEGER NOT NULL        -- ms since the Unix epoch
+);
+CREATE TEMP TABLE IF NOT EXISTS reconcile_seen (
+    session    INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (session, message_id)
+) WITHOUT ROWID;
+";
+
+/// How long an unfinished Reconcile folder session is kept, in ms.
+const RECONCILE_SESSION_MS: i64 = 60 * 60 * 1000;
+
 /// Version 1 ran Jobs inline, so it had no queue columns.
 const MIGRATE_1_TO_2: &str = "
 ALTER TABLE blobs ADD COLUMN staging TEXT;
@@ -109,6 +128,14 @@ pub struct Removed {
     pub staging: Vec<String>,
 }
 
+/// The outcome of Reconcile folder.
+#[derive(Debug, Clone)]
+pub struct Reconciled {
+    pub removed: Removed,
+    pub skipped: Vec<SkippedSighting>,
+    pub has_more_skipped: bool,
+}
+
 /// A Blob row as the daemon needs it.
 #[derive(Debug, Clone)]
 pub struct BlobRecord {
@@ -136,6 +163,7 @@ impl Index {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         conn.execute_batch(SETTINGS_SCHEMA)?;
+        conn.execute_batch(RECONCILE_SCHEMA)?;
         Ok(Index { conn })
     }
 
@@ -241,6 +269,106 @@ impl Index {
         removed.locations = locations as u32;
         tx.commit()?;
         Ok(removed)
+    }
+
+    /// Starts a Reconcile folder session, forgetting sessions left
+    /// unfinished for too long.
+    pub fn begin_reconcile(&mut self, account_key: &str, folder: &str, now_ms: i64) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM reconcile_seen WHERE session IN (
+                 SELECT id FROM reconcile_sessions WHERE started_at < ?1)",
+            [now_ms - RECONCILE_SESSION_MS],
+        )?;
+        tx.execute("DELETE FROM reconcile_sessions WHERE started_at < ?1", [now_ms - RECONCILE_SESSION_MS])?;
+        tx.execute(
+            "INSERT INTO reconcile_sessions (account_key, folder, started_at) VALUES (?1, ?2, ?3)",
+            params![account_key, folder, now_ms],
+        )?;
+        let id = tx.last_insert_rowid() as u64;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Adds Message-IDs to a session. False if there is no such session
+    /// for this Account and folder.
+    pub fn add_to_reconcile(
+        &mut self,
+        session: u64,
+        account_key: &str,
+        folder: &str,
+        message_ids: &[String],
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM reconcile_sessions
+                            WHERE id = ?1 AND account_key = ?2 AND folder = ?3)",
+            params![session as i64, account_key, folder],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO reconcile_seen (session, message_id) VALUES (?1, ?2)",
+            )?;
+            for id in message_ids {
+                insert.execute(params![session as i64, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Ends a session: removes the folder as a Location from every Sighting
+    /// of the Account whose message the session did not list, cleans up,
+    /// and lists the Skipped Sightings left in the folder.
+    pub fn finish_reconcile(&mut self, session: u64, account_key: &str, folder: &str) -> Result<Reconciled> {
+        let tx = self.conn.transaction()?;
+        let locations = tx.execute(
+            "DELETE FROM locations WHERE folder = ?3 AND sighting_id IN (
+                 SELECT s.id FROM sightings s
+                 WHERE s.account_key = ?2 AND s.message_id NOT IN (
+                     SELECT message_id FROM reconcile_seen WHERE session = ?1))",
+            params![session as i64, account_key, folder],
+        )?;
+        let mut removed = clean_up(&tx, account_key, None)?;
+        removed.locations = locations as u32;
+        tx.execute("DELETE FROM reconcile_seen WHERE session = ?1", [session as i64])?;
+        tx.execute("DELETE FROM reconcile_sessions WHERE id = ?1", [session as i64])?;
+
+        let mut page = PageBuilder::new(0);
+        let mut more_rows = false;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT s.message_id, s.synthetic, s.part_name, s.filename, s.skip_reason
+                 FROM sightings s JOIN locations l ON l.sighting_id = s.id
+                 WHERE s.account_key = ?1 AND l.folder = ?2 AND s.skip_reason IS NOT NULL
+                 ORDER BY s.message_id, s.part_name",
+            )?;
+            let mut rows = stmt.query(params![account_key, folder])?;
+            while let Some(r) = rows.next()? {
+                if page.full {
+                    more_rows = true;
+                    break;
+                }
+                page.push(Some(SkippedSighting {
+                    message_id: r.get(0)?,
+                    synthetic: r.get(1)?,
+                    part_name: r.get(2)?,
+                    filename: shorten(r.get(3)?),
+                    skip_reason: parse_skip_reason(&r.get::<_, String>(4)?),
+                }));
+            }
+        }
+        let skipped = page.finish(more_rows);
+        tx.commit()?;
+        Ok(Reconciled {
+            removed,
+            has_more_skipped: skipped.next_offset.is_some(),
+            skipped: skipped.items,
+        })
     }
 
     pub fn blob(&self, hash: &str) -> Result<Option<BlobRecord>> {
@@ -773,6 +901,14 @@ fn skip_reason_str(reason: SkipReason) -> &'static str {
         SkipReason::Encrypted => "encrypted",
         SkipReason::TooLarge => "too_large",
         SkipReason::ExcludedFileType => "excluded_file_type",
+    }
+}
+
+fn parse_skip_reason(s: &str) -> SkipReason {
+    match s {
+        "encrypted" => SkipReason::Encrypted,
+        "too_large" => SkipReason::TooLarge,
+        _ => SkipReason::ExcludedFileType,
     }
 }
 

@@ -41,6 +41,7 @@ pub enum Request {
     RecordSighting(RecordSighting),
     UploadBlob(UploadBlob),
     RemoveLocation(RemoveLocation),
+    ReconcileFolder(ReconcileFolder),
     TextSearch(TextSearch),
     ListSightings(ListSightings),
     /// Settings: replies with the current [`Settings`].
@@ -238,6 +239,45 @@ pub struct RemoveLocation {
     pub folder: String,
 }
 
+/// Reconcile folder: these are all the messages now in one folder of one
+/// Account. Every Sighting of the Account whose message is not in the list
+/// loses the folder as a Location, and clean-up cascades as for
+/// [`RemoveLocation`]. The reply lists the Skipped Sightings still in the
+/// folder.
+///
+/// A big folder's Message-IDs can be sent in batches, to keep each request
+/// small: every batch but the last has `more: true`, and the reply to the
+/// first is [`Reply::ReconcileContinues`] with a `session` that the later
+/// batches carry. Nothing is removed until the last batch. A session not
+/// finished within an hour is forgotten.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconcileFolder {
+    pub account: Account,
+    /// Folder path, as recorded by Record Sighting.
+    pub folder: String,
+    /// Message-IDs (real or synthetic) of messages in the folder.
+    #[serde(default)]
+    pub message_ids: Vec<String>,
+    /// More batches of Message-IDs follow.
+    #[serde(default)]
+    pub more: bool,
+    /// The session of a reconcile sent in batches, from the reply to its
+    /// first batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+}
+
+/// A Skipped Sighting as Reconcile folder lists it, so the add-on can
+/// check it again against the current settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkippedSighting {
+    pub message_id: String,
+    pub synthetic: bool,
+    pub part_name: String,
+    pub filename: String,
+    pub skip_reason: SkipReason,
+}
+
 /// Upload Blob as the daemon receives it: the shim has already written the
 /// chunks to a staging file. The daemon checks the hash and queues a Job,
 /// replying `queued`. The staging file is kept while the Job is queued or
@@ -390,6 +430,24 @@ pub enum Reply {
         /// Sightings were left.
         #[serde(default)]
         blobs: u32,
+    },
+    /// The reply to a batch of Reconcile folder with `more: true`.
+    ReconcileContinues {
+        session: u64,
+    },
+    /// The reply to the last batch of Reconcile folder.
+    FolderReconciled {
+        /// How many Locations were removed (the folder, from each Sighting
+        /// of a message not in it).
+        locations: u32,
+        sightings: u32,
+        blobs: u32,
+        /// The Skipped Sightings that have the folder as a Location, by
+        /// Message-ID and part name. Kept small: see `has_more_skipped`.
+        skipped: Vec<SkippedSighting>,
+        /// The folder has more Skipped Sightings than fit in the reply.
+        #[serde(default)]
+        has_more_skipped: bool,
     },
     SearchResults {
         results: Vec<SearchResult>,

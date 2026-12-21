@@ -11,7 +11,8 @@ use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
     Account, CheckBlob, JobCounts, JobState, RecordSighting, RemoveLocation, Reply, Request,
-    SearchResult, SettingsUpdate, SkipReason, SkippedCounts, TextSearch, UploadBlob,
+    ReconcileFolder, SearchResult, SettingsUpdate, SkipReason, SkippedCounts, SkippedSighting,
+    TextSearch, UploadBlob,
 };
 use sha2::{Digest, Sha256};
 
@@ -273,4 +274,171 @@ fn a_sighting_whose_bytes_changed_takes_its_old_unsighted_blob_with_it() {
     assert!(h.search("first").is_empty());
     assert_eq!(h.search("second").len(), 1);
     assert_eq!(h.jobs().indexed, 1);
+}
+
+// Reconcile folder.
+
+impl Harness {
+    fn reconcile(&self, folder: &str, message_ids: &[&str]) -> Reply {
+        self.request(Request::ReconcileFolder(ReconcileFolder {
+            account: account(),
+            folder: folder.into(),
+            message_ids: message_ids.iter().map(|m| m.to_string()).collect(),
+            more: false,
+            session: None,
+        }))
+    }
+}
+
+fn reconciled(reply: Reply) -> (u32, u32, u32, Vec<SkippedSighting>) {
+    match reply {
+        Reply::FolderReconciled { locations, sightings, blobs, skipped, has_more_skipped } => {
+            assert!(!has_more_skipped);
+            (locations, sightings, blobs, skipped)
+        }
+        other => panic!("expected folder_reconciled, got {other:?}"),
+    }
+}
+
+#[test]
+fn reconciling_a_folder_removes_the_messages_no_longer_in_it() {
+    let mut h = Harness::new();
+    h.index(hashed("kept@x", "kept.pdf", "kept invoice"), "kept invoice");
+    h.index(hashed("gone@x", "gone.pdf", "gone invoice"), "gone invoice");
+
+    let (locations, sightings, blobs, _) = reconciled(h.reconcile("/INBOX", &["kept@x", "new@x"]));
+
+    assert_eq!((locations, sightings, blobs), (1, 1, 1));
+    let results = h.search("invoice");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].sighting.message_id, "kept@x");
+    assert_eq!(h.check("gone invoice"), UNKNOWN);
+}
+
+#[test]
+fn reconciling_one_folder_leaves_other_folders_and_accounts_alone() {
+    let mut h = Harness::new();
+    // The same Gmail message under two labels, and the same bytes in another Account.
+    h.index(hashed("pcn@x", "pcn.pdf", "penalty notice"), "penalty notice");
+    h.record(RecordSighting { folder: "/Receipts".into(), ..hashed("pcn@x", "pcn.pdf", "penalty notice") });
+    h.record(RecordSighting {
+        account: Account { key: "me@home.example/pop3".into(), id_hint: None },
+        ..hashed("pcn@x", "pcn.pdf", "penalty notice")
+    });
+
+    let (locations, sightings, blobs, _) = reconciled(h.reconcile("/INBOX", &[]));
+
+    assert_eq!((locations, sightings, blobs), (1, 0, 0));
+    match h.request(Request::ListSightings(dochound_protocol::ListSightings {
+        hash: sha256("penalty notice"),
+        filters: Default::default(),
+        offset: 0,
+        limit: 20,
+    })) {
+        Reply::Sightings { sightings, .. } => {
+            let mut seen: Vec<(String, Vec<String>)> =
+                sightings.into_iter().map(|s| (s.account.key, s.folders)).collect();
+            seen.sort();
+            assert_eq!(
+                seen,
+                vec![
+                    (WORK.to_string(), vec!["/Receipts".to_string()]),
+                    ("me@home.example/pop3".to_string(), vec!["/INBOX".to_string()]),
+                ]
+            );
+        }
+        other => panic!("expected sightings, got {other:?}"),
+    }
+}
+
+#[test]
+fn reconcile_lists_the_skipped_sightings_still_in_the_folder_for_checking_again() {
+    let mut h = Harness::new();
+    h.index(hashed("ok@x", "ok.pdf", "fine"), "fine");
+    h.record(skipped("big@x", "1.2", SkipReason::TooLarge));
+    h.record(RecordSighting { filename: "smime.p7m".into(), ..skipped("sealed@x", "1", SkipReason::Encrypted) });
+    h.record(skipped("gone@x", "1.2", SkipReason::ExcludedFileType));
+    h.record(RecordSighting { folder: "/Elsewhere".into(), ..skipped("other@x", "1.2", SkipReason::TooLarge) });
+
+    let (_, sightings, _, skipped) = reconciled(h.reconcile("/INBOX", &["ok@x", "big@x", "sealed@x"]));
+
+    assert_eq!(sightings, 1, "the Skipped Sighting of the gone message went");
+    assert_eq!(
+        skipped,
+        vec![
+            SkippedSighting {
+                message_id: "big@x".into(),
+                synthetic: false,
+                part_name: "1.2".into(),
+                filename: "scan.pdf".into(),
+                skip_reason: SkipReason::TooLarge,
+            },
+            SkippedSighting {
+                message_id: "sealed@x".into(),
+                synthetic: false,
+                part_name: "1".into(),
+                filename: "smime.p7m".into(),
+                skip_reason: SkipReason::Encrypted,
+            },
+        ]
+    );
+    assert_eq!(h.skipped(), SkippedCounts { encrypted: 1, too_large: 2, excluded_file_type: 0 });
+}
+
+#[test]
+fn a_big_folder_can_be_reconciled_in_batches() {
+    let mut h = Harness::new();
+    for m in ["a@x", "b@x", "c@x"] {
+        h.index(hashed(m, &format!("{m}.pdf"), &format!("invoice {m}")), &format!("invoice {m}"));
+    }
+    let batch = |ids: &[&str], more: bool, session: Option<u64>| {
+        h.request(Request::ReconcileFolder(ReconcileFolder {
+            account: account(),
+            folder: "/INBOX".into(),
+            message_ids: ids.iter().map(|m| m.to_string()).collect(),
+            more,
+            session,
+        }))
+    };
+
+    let Reply::ReconcileContinues { session } = batch(&["a@x"], true, None) else { panic!("expected a session") };
+    assert_eq!(h.search("invoice").len(), 3, "nothing is removed before the last batch");
+    assert_eq!(batch(&["c@x"], true, Some(session)), Reply::ReconcileContinues { session });
+    let (locations, ..) = reconciled(batch(&[], false, Some(session)));
+
+    assert_eq!(locations, 1);
+    let mut left: Vec<String> = h.search("invoice").into_iter().map(|r| r.sighting.message_id).collect();
+    left.sort();
+    assert_eq!(left, vec!["a@x", "c@x"]);
+    assert!(
+        matches!(batch(&[], false, Some(session)), Reply::Error { .. }),
+        "a finished session cannot be used again"
+    );
+}
+
+#[test]
+fn a_batch_for_an_unknown_session_or_another_folder_is_refused_and_removes_nothing() {
+    let mut h = Harness::new();
+    h.index(hashed("a@x", "a.pdf", "invoice"), "invoice");
+    let Reply::ReconcileContinues { session } = h.request(Request::ReconcileFolder(ReconcileFolder {
+        account: account(),
+        folder: "/Archive".into(),
+        message_ids: vec![],
+        more: true,
+        session: None,
+    })) else {
+        panic!("expected a session")
+    };
+
+    for (folder, session) in [("/INBOX", session), ("/INBOX", 9999)] {
+        let reply = h.request(Request::ReconcileFolder(ReconcileFolder {
+            account: account(),
+            folder: folder.into(),
+            message_ids: vec![],
+            more: false,
+            session: Some(session),
+        }));
+        assert!(matches!(reply, Reply::Error { code: dochound_protocol::ErrorCode::BadRequest, .. }), "{reply:?}");
+    }
+    assert_eq!(h.search("invoice").len(), 1);
 }

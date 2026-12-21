@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
-    CheckBlob, ErrorCode, JobState, ListSightings, RecordSighting, RemoveLocation, Reply,
+    CheckBlob, ErrorCode, JobState, ListSightings, ReconcileFolder, RecordSighting, RemoveLocation, Reply,
     Request, SearchFilters, Settings, SettingsUpdate, TextSearch, UploadBlob, RECENT_ERRORS,
 };
 use sha2::{Digest, Sha256};
@@ -81,6 +81,7 @@ impl Daemon {
             Request::RecordSighting(s) => inner.record_sighting(&s),
             Request::UploadBlob(u) => inner.upload_blob(&u),
             Request::RemoveLocation(r) => inner.remove_location(&r),
+            Request::ReconcileFolder(r) => inner.reconcile_folder(&r),
             Request::TextSearch(q) => inner.text_search(&q),
             Request::ListSightings(l) => inner.list_sightings(&l),
             Request::GetSettings => Ok(Reply::Settings(Box::new(inner.settings().clone()))),
@@ -271,6 +272,38 @@ impl Inner {
             .remove_location(&r.account.key, &r.message_id, &r.folder)
             .map_err(internal)?;
         Ok(self.removed(removed))
+    }
+
+    fn reconcile_folder(&self, r: &ReconcileFolder) -> Result<Reply, Reply> {
+        if r.account.key.is_empty() || r.folder.is_empty() {
+            return Err(bad_request("account key and folder are required"));
+        }
+        let mut index = self.index();
+        let session = match r.session {
+            Some(session) => session,
+            None => index.begin_reconcile(&r.account.key, &r.folder, now_ms()).map_err(internal)?,
+        };
+        let known = index
+            .add_to_reconcile(session, &r.account.key, &r.folder, &r.message_ids)
+            .map_err(internal)?;
+        if !known {
+            return Err(bad_request(
+                "no such Reconcile folder session for this Account and folder; start again",
+            ));
+        }
+        if r.more {
+            return Ok(Reply::ReconcileContinues { session });
+        }
+        let done = index.finish_reconcile(session, &r.account.key, &r.folder).map_err(internal)?;
+        drop(index);
+        self.delete_staging(&done.removed);
+        Ok(Reply::FolderReconciled {
+            locations: done.removed.locations,
+            sightings: done.removed.sightings,
+            blobs: done.removed.blobs,
+            skipped: done.skipped,
+            has_more_skipped: done.has_more_skipped,
+        })
     }
 
     /// Deletes the staging files of the queued Jobs a clean-up dropped.
