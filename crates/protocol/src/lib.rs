@@ -1,0 +1,201 @@
+//! The DocHound request protocol, shared by the shim and the daemon.
+//!
+//! Every message is UTF-8 JSON. On the wire (Native Messaging on stdin/stdout,
+//! and the daemon's Unix socket) each message is preceded by its length as a
+//! `u32` in native byte order; see [`framing`].
+//!
+//! A request is `{"id": <n>, "op": "<operation>", ...fields}` and its reply is
+//! `{"id": <n>, "result": "<kind>", ...fields}`. A failure is a reply with
+//! `"result": "error"`.
+
+use serde::{Deserialize, Serialize};
+
+pub mod framing;
+pub mod paths;
+
+/// The Thunderbird add-on ID. The shim refuses any other caller, and the
+/// native host manifest lists only this ID in `allowed_extensions`.
+pub const ADDON_ID: &str = "dochound@albal.github.io";
+
+/// The native host name the add-on passes to `runtime.connectNative`.
+pub const NATIVE_HOST_NAME: &str = "dochound";
+
+/// Size of one raw chunk of Blob bytes sent by the add-on (before base64).
+pub const CHUNK_SIZE: usize = 512 * 1024;
+
+/// A request with its correlation id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Envelope<T> {
+    pub id: u64,
+    #[serde(flatten)]
+    pub body: T,
+}
+
+/// A request the daemon understands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    RecordSighting(RecordSighting),
+    UploadBlob(UploadBlob),
+    TextSearch(TextSearch),
+}
+
+/// An Account as the add-on identifies it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Account {
+    /// Identity email address plus account type, e.g. `al@example.com/imap`.
+    pub key: String,
+    /// Thunderbird's `account.id` (e.g. `account3`). Differs between profiles,
+    /// so it is only a hint for finding the account again.
+    #[serde(default)]
+    pub id_hint: Option<String>,
+}
+
+/// Record Sighting: one Attachment seen in one message of one Account.
+/// A Sighting that already exists gains the Location.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordSighting {
+    pub account: Account,
+    pub message_id: String,
+    #[serde(default)]
+    pub synthetic: bool,
+    pub part_name: String,
+    /// SHA-256 of the Attachment bytes, lowercase hex. `None` for a Skipped
+    /// Sighting whose bytes were never hashed.
+    #[serde(default)]
+    pub hash: Option<String>,
+    pub filename: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub author: String,
+    /// Message date in milliseconds since the Unix epoch.
+    #[serde(default)]
+    pub date: i64,
+    /// Folder path of the Location.
+    pub folder: String,
+}
+
+/// Upload Blob as the daemon receives it: the shim has already written the
+/// chunks to a staging file. Once received, the daemon checks the hash, runs
+/// the Job and deletes the staging file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadBlob {
+    pub hash: String,
+    #[serde(default)]
+    pub mime: String,
+    /// File name (no directories) inside the staging directory.
+    pub staging: String,
+}
+
+/// One chunk of Upload Blob as the add-on sends it to the shim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadChunk {
+    pub hash: String,
+    #[serde(default)]
+    pub mime: String,
+    /// Byte offset of this chunk in the Blob.
+    pub offset: u64,
+    /// Base64 of the raw chunk bytes.
+    pub data: String,
+    /// True on the last chunk; the upload is then complete.
+    pub done: bool,
+}
+
+/// Text Search over extracted text and filenames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextSearch {
+    pub query: String,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+}
+
+fn default_limit() -> u32 {
+    20
+}
+
+/// A reply to a request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum Reply {
+    SightingRecorded {
+        /// False when the Sighting already existed (it may have gained a Location).
+        created: bool,
+    },
+    /// Sent by the shim for every chunk but the last.
+    ChunkStored,
+    BlobUploaded {
+        job: JobState,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    SearchResults {
+        results: Vec<SearchResult>,
+        has_more: bool,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+impl Reply {
+    pub fn error(code: ErrorCode, message: impl Into<String>) -> Self {
+        Reply::Error {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    HashMismatch,
+    Internal,
+    Unavailable,
+}
+
+/// The state of a Blob's Job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Queued,
+    Extracting,
+    Indexed,
+    Failed,
+}
+
+/// One Text Search result: one per Blob.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub hash: String,
+    pub filename: String,
+    /// Extracted text around the match. Matches are wrapped in
+    /// [`MATCH_START`] and [`MATCH_END`] so the page can escape the text
+    /// before turning them into markup.
+    pub snippet: String,
+    /// How the text was extracted, e.g. `pdftotext`.
+    pub method: Option<String>,
+    /// The newest Sighting of the Blob.
+    pub sighting: SightingSummary,
+    /// How many other Sightings the Blob has.
+    pub other_sightings: u32,
+}
+
+pub const MATCH_START: char = '\u{2}';
+pub const MATCH_END: char = '\u{3}';
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SightingSummary {
+    pub account: Account,
+    pub message_id: String,
+    pub synthetic: bool,
+    pub subject: String,
+    pub author: String,
+    pub date: i64,
+    pub folders: Vec<String>,
+}
