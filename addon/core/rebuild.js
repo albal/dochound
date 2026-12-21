@@ -18,7 +18,7 @@
 // - `messages`: `getAttachmentFile(id, partName)`
 // - `locate(sighting)`: Open Message's `locate` from ./open-message.js
 
-import { uploadBlob } from "./indexer.js";
+import { isUnavailable, uploadBlob } from "./indexer.js";
 import { fetchBlob } from "./jobs.js";
 
 /**
@@ -32,11 +32,6 @@ function blocker(status) {
   if (visual.state !== "available") return "unavailable";
   if (status.paused) return "paused";
   return null;
-}
-
-/** True when the native host has gone, so carrying on is pointless. */
-function lostHost(e) {
-  return e?.code === "unavailable";
 }
 
 export function createEmbeddingRebuilder({
@@ -81,7 +76,7 @@ export function createEmbeddingRebuilder({
           const reply = await uploadBlob(daemon, blob.hash, mime, bytes, { embedOnly: true });
           if (reply.queued) result.embedded++;
         } catch (e) {
-          if (lostHost(e)) throw e;
+          if (isUnavailable(e)) throw e;
           if (e?.code === "visual_unavailable") {
             stop = "disabled";
             break;

@@ -76,7 +76,7 @@ export async function uploadBlob(daemon, hash, mime, bytes, { forceOcr, embedOnl
 }
 
 /** True when the native host has gone, so carrying on is pointless. */
-function isUnavailable(e) {
+export function isUnavailable(e) {
   return e instanceof DaemonError && e.code === "unavailable";
 }
 

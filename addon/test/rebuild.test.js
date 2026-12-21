@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 
 import { createEmbeddingRebuilder } from "../core/rebuild.js";
 import { sha256Hex } from "../core/bytes.js";
+import { DaemonError } from "../core/daemon-client.js";
 import { createMessageOpener } from "../core/open-message.js";
 import { fakeMailProfile } from "./fakes.js";
 
@@ -302,9 +303,7 @@ test("losing the native host stops the rebuild", async () => {
   const request = daemon.request;
   daemon.request = async (body) => {
     if (body.op === "upload_blob") {
-      const e = new Error("the native host disconnected");
-      e.code = "unavailable";
-      throw e;
+      throw new DaemonError("unavailable", "the native host disconnected");
     }
     return request(body);
   };
