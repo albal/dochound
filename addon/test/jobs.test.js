@@ -201,11 +201,14 @@ test("re-extracting fetches the Attachment again through its Sighting and upload
   assert.deepEqual(port.sent.map((m) => m.op), ["upload_blob"], "no Sighting is recorded again");
 });
 
-test("retrying a failed Job uploads the bytes again without forced OCR", async () => {
-  const { actions, port, target } = await actionsSetup();
+test("retrying a failed Job uploads the bytes again without forced OCR or asking Check Blob", async () => {
+  const port = fakeNativePort({
+    check_blob: () => ({ result: "blob_checked", known: true, job: "failed", error: "damaged PDF" }),
+  });
+  const { actions, target } = await actionsSetup({ port });
   await actions.resend(target, { forceOcr: false });
-  const [upload] = port.sent.filter((m) => m.op === "upload_blob");
-  assert.equal(upload.force_ocr, false);
+  assert.deepEqual(port.sent.map((m) => m.op), ["upload_blob"]);
+  assert.equal(port.sent[0].force_ocr, false);
 });
 
 test("the message is looked for in the Sighting's Account, and other bytes are never sent", async () => {

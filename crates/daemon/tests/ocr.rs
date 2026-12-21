@@ -153,7 +153,7 @@ fn a_pdf_that_already_has_enough_text_is_not_ocrd() {
 
 fn failed(reply: Reply) -> String {
     match reply {
-        Reply::BlobChecked { known: false, job: Some(JobState::Failed), error: Some(e) } => e,
+        Reply::BlobChecked { known: true, job: Some(JobState::Failed), error: Some(e) } => e,
         other => panic!("expected a failed Job, got {other:?}"),
     }
 }

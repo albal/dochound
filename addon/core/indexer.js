@@ -330,8 +330,8 @@ export function createIndexer({ messages, accounts, daemon }) {
      *   indexed: number, failed: {filename: string, error: string}[]}>}
      *   `sightings` counts every Sighting recorded, `skipped` the Skipped
      *   Sightings among them; `uploaded` counts Attachments whose bytes were
-     *   sent; `indexed` those whose Blob is now known to the daemon (queued,
-     *   extracting or indexed), whether sent or already there. A Job that
+     *   sent; `indexed` those whose Blob is now known to the daemon (in any
+     *   Job state, failed included), whether sent or already there. A Job that
      *   fails later shows in Status, not here.
      */
     async indexMessage(header) {

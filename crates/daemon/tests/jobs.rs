@@ -281,7 +281,7 @@ fn pause_stops_new_jobs_from_starting_and_resume_continues_them() {
 }
 
 #[test]
-fn a_failed_job_shows_its_error_in_status_and_is_not_known() {
+fn a_failed_job_shows_its_error_in_status_and_is_known_so_it_is_not_sent_again() {
     let mut h = Harness::new();
     h.gate.open();
     h.index("fail scan");
@@ -303,7 +303,7 @@ fn a_failed_job_shows_its_error_in_status_and_is_not_known() {
     assert_eq!(
         h.check("fail scan"),
         Reply::BlobChecked {
-            known: false,
+            known: true,
             job: Some(JobState::Failed),
             error: Some("could not read fail scan".into())
         }

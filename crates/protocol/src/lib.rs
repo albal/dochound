@@ -556,10 +556,11 @@ pub struct RebuildBlob {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
-    /// The answer to Check Blob. `known` is true when the daemon has the
-    /// Blob's bytes and its Job is queued, extracting or indexed, so the
-    /// add-on need not send them. A Blob whose Job failed is not known: the
-    /// add-on sends its bytes again, which retries the Job.
+    /// The answer to Check Blob. `known` is true when the daemon has had
+    /// the Blob's bytes, whatever its Job's state, so the add-on need not
+    /// send them. A Blob whose Job failed is known too, so a Re-index or new
+    /// mail doesn't re-run it; only the explicit Retry uploads it again,
+    /// without asking Check Blob first.
     BlobChecked {
         known: bool,
         /// The Blob's Job state, or `None` when the daemon has never had its bytes.

@@ -311,7 +311,7 @@ fn a_file_with_no_extractor_fails_its_job_with_an_error() {
     h.record(sighting(&sha256(bytes), "notes.txt"));
     assert_eq!(h.upload(bytes).0, QUEUED);
     match h.check(&sha256(bytes)) {
-        Reply::BlobChecked { known: false, job: Some(JobState::Failed), error: Some(e) } => {
+        Reply::BlobChecked { known: true, job: Some(JobState::Failed), error: Some(e) } => {
             assert!(e.contains("no extractor"), "{e}")
         }
         other => panic!("expected a failed Job, got {other:?}"),
@@ -336,14 +336,14 @@ fn check_blob_says_a_blob_is_unknown_until_its_bytes_are_uploaded() {
 }
 
 #[test]
-fn a_blob_whose_job_failed_is_not_known_so_the_addon_sends_it_again() {
+fn a_blob_whose_job_failed_is_known_so_a_re_index_does_not_send_it_again() {
     let mut h = Harness::new();
     let bytes = b"just some plain text, not a PDF";
     h.upload(bytes);
     assert_eq!(
         h.check(&sha256(bytes)),
         Reply::BlobChecked {
-            known: false,
+            known: true,
             job: Some(JobState::Failed),
             error: Some("no extractor for this file type (application/pdf)".into())
         }

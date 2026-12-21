@@ -169,15 +169,16 @@ test("for an unknown Blob, the add-on checks first, records the Sighting, then s
   );
 });
 
-test("a Blob whose Job failed is sent again", async () => {
+test("a Blob whose Job failed is not sent again by indexing: only Retry re-runs it", async () => {
   const port = fakeNativePort({
-    check_blob: () => ({ result: "blob_checked", known: false, job: "failed" }),
+    check_blob: () => ({ result: "blob_checked", known: true, job: "failed", error: "damaged PDF" }),
   });
   const { indexer } = setup([pdf(new TextEncoder().encode("abc"))], { port });
 
-  await indexer.indexMessage(header());
+  const summary = await indexer.indexMessage(header());
 
-  assert.equal(port.sent.filter((m) => m.op === "upload_blob").length, 1);
+  assert.equal(port.sent.filter((m) => m.op === "upload_blob").length, 0);
+  assert.equal(summary.sightings, 1);
 });
 
 test("PDFs and PNG, JPEG, WebP and TIFF images are sent; other Attachments are left alone", async () => {

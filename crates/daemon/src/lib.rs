@@ -299,7 +299,9 @@ impl Inner {
         check_hash_format(&c.hash)?;
         let blob = self.index().blob(&c.hash).map_err(internal)?;
         let job = blob.as_ref().map(|b| b.job_state);
-        let known = matches!(job, Some(state) if state != JobState::Failed);
+        // A failed Blob is known too, so a Re-index doesn't re-run its Job:
+        // only the explicit Retry uploads it again.
+        let known = job.is_some();
         let error = blob.and_then(|b| b.error);
         Ok(Reply::BlobChecked { known, job, error })
     }
