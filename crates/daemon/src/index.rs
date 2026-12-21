@@ -61,6 +61,14 @@ CREATE TABLE locations (
 );
 "#;
 
+/// Created on every open, so Indexes made before settings existed gain it.
+const SETTINGS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL                 -- JSON of dochound_protocol::Settings
+);
+";
+
 pub struct Index {
     conn: Connection,
 }
@@ -87,7 +95,24 @@ impl Index {
             conn.execute_batch(SCHEMA)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        conn.execute_batch(SETTINGS_SCHEMA)?;
         Ok(Index { conn })
+    }
+
+    /// The stored settings (JSON), if they were ever saved.
+    pub fn settings_json(&self) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM settings WHERE key = 'daemon'", [], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn save_settings_json(&mut self, json: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('daemon', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [json],
+        )?;
+        Ok(())
     }
 
     /// Records a Sighting and its Location. Returns true if the Sighting is new.
@@ -181,12 +206,20 @@ impl Index {
     }
 
     /// Stores extracted text and marks the Job indexed.
-    pub fn store_text(&mut self, hash: &str, method: &str, text: &str, now_ms: i64) -> Result<()> {
+    pub fn store_text(
+        &mut self,
+        hash: &str,
+        method: &str,
+        language: Option<&str>,
+        text: &str,
+        now_ms: i64,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE blobs SET job_state = 'indexed', error = NULL, method = ?2, indexed_at = ?3
+            "UPDATE blobs SET job_state = 'indexed', error = NULL, method = ?2, language = ?3,
+                 indexed_at = ?4
              WHERE hash = ?1",
-            params![hash, method, now_ms],
+            params![hash, method, language, now_ms],
         )?;
         let id: i64 = tx.query_row("SELECT id FROM blobs WHERE hash = ?1", [hash], |r| r.get(0))?;
         tx.execute("DELETE FROM blob_text WHERE rowid = ?1", [id])?;
@@ -265,7 +298,7 @@ impl Index {
     ) -> Result<Vec<Hit>> {
         let (clause, mut args) = filter_sql(filters);
         let sql = format!(
-            "SELECT b.hash, b.method, snippet(blob_text, -1, '{MATCH_START}', '{MATCH_END}', '…', 24)
+            "SELECT b.hash, b.method, b.language, snippet(blob_text, -1, '{MATCH_START}', '{MATCH_END}', '…', 24)
              FROM blob_text JOIN blobs b ON b.id = blob_text.rowid
              WHERE blob_text MATCH ?
                AND EXISTS (SELECT 1 FROM sightings s WHERE s.hash = b.hash AND {clause})
@@ -280,7 +313,8 @@ impl Index {
             Ok(Hit {
                 hash: r.get(0)?,
                 method: r.get(1)?,
-                snippet: r.get(2)?,
+                language: r.get(2)?,
+                snippet: r.get(3)?,
             })
         })?;
         rows.collect()
@@ -355,6 +389,7 @@ impl Index {
             filename: sighting.filename.clone(),
             snippet: shorten_to(hit.snippet, MAX_SNIPPET_CHARS),
             method: hit.method,
+            language: hit.language,
             sighting,
             other_sightings: total.saturating_sub(1),
         }))
@@ -414,6 +449,7 @@ impl<T: serde::Serialize> PageBuilder<T> {
 struct Hit {
     hash: String,
     method: Option<String>,
+    language: Option<String>,
     snippet: String,
 }
 

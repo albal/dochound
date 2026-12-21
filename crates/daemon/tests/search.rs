@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::Path;
 
-use dochound_daemon::extract::{Extraction, Extractor};
+use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
@@ -25,9 +25,9 @@ const DAY: i64 = 86_400_000;
 struct PlainText;
 
 impl Extractor for PlainText {
-    fn extract(&self, file: &Path, _mime: &str) -> Result<Extraction, String> {
+    fn extract(&self, file: &Path, _mime: &str, _options: &ExtractOptions) -> Result<Extraction, String> {
         let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
-        Ok(Extraction { text, method: "plain".into() })
+        Ok(Extraction { text, method: "plain".into(), language: None })
     }
 }
 
