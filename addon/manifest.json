@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DocHound",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Search the text inside your email attachments, entirely on your own machine.",
   "browser_specific_settings": {
     "gecko": {
