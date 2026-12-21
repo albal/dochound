@@ -196,6 +196,17 @@ fn upload_whose_bytes_do_not_match_the_hash_is_rejected() {
 }
 
 #[test]
+fn an_upload_with_a_malformed_hash_is_refused_and_its_staging_file_deleted() {
+    let mut h = Harness::new();
+    let staging = h.stage(NATIVE_TEXT_PDF);
+    match h.upload_staged("not-a-hash", &staging) {
+        Reply::Error { code, .. } => assert_eq!(code, ErrorCode::BadRequest),
+        other => panic!("expected bad request, got {other:?}"),
+    }
+    assert!(!h.paths.staging_dir.join(&staging).exists(), "staging file must be deleted");
+}
+
+#[test]
 fn staging_file_is_deleted_after_the_job() {
     let mut h = Harness::new();
     h.record(sighting(&sha256(NATIVE_TEXT_PDF), "pcn.pdf"));

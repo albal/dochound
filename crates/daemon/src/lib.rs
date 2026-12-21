@@ -522,10 +522,11 @@ impl Inner {
     }
 
     /// Checks the staged bytes against the hash and queues a Job, keeping
-    /// the staging file for it. Bytes no Job needs are deleted at once.
+    /// the staging file for it. Bytes no Job needs, and those of a refused
+    /// upload, are deleted at once.
     fn upload_blob(self: &Arc<Self>, u: &UploadBlob) -> Result<Reply, Reply> {
-        check_hash_format(&u.hash)?;
         let staged = StagedFile::new(&self.staging_dir, &u.staging)?;
+        check_hash_format(&u.hash)?;
         let (actual, size) = sha256_file(&staged.0).map_err(|e| {
             Reply::error(ErrorCode::BadRequest, format!("cannot read staging file: {e}"))
         })?;
