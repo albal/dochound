@@ -30,7 +30,8 @@ echo "Installed DocHound in $PREFIX"
 "$PREFIX/dochound-setup" install-user-manifest "$PREFIX/dochound-shim"
 
 mkdir -p "$UNIT_DIR"
-sed "s|^ExecStart=.*|ExecStart=$PREFIX/dochound-daemon|" "$HERE/dochound.service" > "$UNIT_DIR/dochound.service"
+# Quoted, because a home folder may contain spaces.
+sed "s|^ExecStart=.*|ExecStart=\"$PREFIX/dochound-daemon\"|" "$HERE/dochound.service" > "$UNIT_DIR/dochound.service"
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload || true
 fi

@@ -52,7 +52,8 @@ test("install.sh installs for the current user and registers the host", () => {
     assert.deepEqual(manifest.allowed_extensions, [ADDON_ID]);
   }
   const unit = fs.readFileSync(unitFile(box), "utf8");
-  assert.match(unit, new RegExp(`^ExecStart=${path.join(libDir(box), "dochound-daemon")}$`, "m"));
+  assert.match(unit, /^ExecStart="(.*)"$/m);
+  assert.equal(/^ExecStart="(.*)"$/m.exec(unit)[1], path.join(libDir(box), "dochound-daemon"));
   // The service is optional: installed, but not switched on.
   assert.match(toolLog(box), /^systemctl --user daemon-reload$/m);
   assert.doesNotMatch(toolLog(box), /enable/);

@@ -16,9 +16,10 @@ export const ADDON_ID = JSON.parse(
   fs.readFileSync(path.join(REPO, "addon/manifest.json"), "utf8"),
 ).browser_specific_settings.gecko.id;
 
-/** A fresh sandbox: `home`, `root` (stands in for `/`), and `bin` for fake tools. */
+/** A fresh sandbox: `home`, `root` (stands in for `/`), and `bin` for fake tools.
+ *  Its path has a space in it, as a user's home folder may. */
 export function sandbox() {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "dochound-pkg-")));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "dochound pkg-")));
   const box = {
     dir,
     home: path.join(dir, "home"),

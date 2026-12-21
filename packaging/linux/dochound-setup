@@ -298,13 +298,16 @@ detect() {
     elif [ -z "$profiles" ]; then
       status="not ready: start it once, then run 'dochound-setup flatpak-enable'"
     else
-      for profile in $profiles; do
+      # A here-document, not a pipe, so that the loop can set $status.
+      while IFS= read -r profile; do
         case $(profile_route "$profile") in
           none) status="not ready: run 'dochound-setup flatpak-enable'" ;;
           portal) [ "$portal" = no ] && status="not ready: there is no WebExtensions portal; see 'dochound-setup flatpak-enable'" ;;
           proxy) proxy_installed || status="not ready: xdg-native-messaging-proxy is not installed" ;;
         esac
-      done
+      done <<PROFILES
+$profiles
+PROFILES
     fi
     echo "Thunderbird Flatpak ($id): $status"
   done
