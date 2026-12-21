@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { accountKey, createIndexer, CHUNK_SIZE } from "../core/indexer.js";
+import { accountKey, createIndexer, CHUNK_SIZE, plainAttachments } from "../core/indexer.js";
 import { connectDaemon } from "../core/daemon-client.js";
 import { fakeAccountsApi, fakeMessagesApi, fakeNativePort } from "./fakes.js";
 
@@ -317,19 +317,35 @@ test("an empty folder indexes nothing, and is only reconciled", async () => {
   assert.equal(summary.sightings, 0);
 });
 
-test("a message whose Attachments can't be listed is reported and the folder carries on", async () => {
+test("a message that can't be read is reported and the folder carries on", async () => {
   const { indexer, messages } = folderSetup(3, distinct);
-  const listAttachments = messages.listAttachments;
-  messages.listAttachments = async (id) => {
-    if (id === 1001) throw new Error("message body not downloaded");
-    return listAttachments(id);
+  const getFull = messages.getFull;
+  messages.getFull = async (id, options) => {
+    if (id === 1001) throw new Error("Error reading message 1001");
+    return getFull(id, options);
   };
 
   const summary = await indexer.indexFolder(ALL_MAIL);
 
   assert.equal(summary.messages, 3);
   assert.equal(summary.sightings, 2);
-  assert.deepEqual(summary.failed, [{ filename: "msg-1@example.com", error: "message body not downloaded" }]);
+  assert.deepEqual(summary.failed, [{ filename: "msg-1@example.com", error: "Error reading message 1001" }]);
+});
+
+test("a plain message is read once: its Attachments come from getFull, without listAttachments", async () => {
+  const { indexer, messages } = folderSetup(3, distinct);
+  const listed = [];
+  const listAttachments = messages.listAttachments;
+  messages.listAttachments = async (id) => {
+    listed.push(id);
+    return listAttachments(id);
+  };
+
+  const summary = await indexer.indexFolder(ALL_MAIL);
+
+  assert.deepEqual(listed, []);
+  assert.equal(summary.sightings, 3);
+  assert.equal(summary.uploaded, 3);
 });
 
 test("Index folder stops, rather than failing every message, when the native host goes away", async () => {
@@ -461,6 +477,42 @@ test("a PGP/MIME encrypted message is a Skipped Sighting 'encrypted' too", async
   });
   assert.deepEqual(messages.decrypted, []);
   assert.deepEqual(sightings.map((s) => [s.part_name, s.skip_reason]), [["1", "encrypted"]]);
+});
+
+test("getFull's tree gives the Attachments listAttachments would: named parts, not what is inside them", () => {
+  const full = {
+    partName: "1",
+    contentType: "multipart/mixed",
+    decryptionStatus: "none",
+    headers: {},
+    parts: [
+      { partName: "1.1", contentType: "multipart/alternative", headers: {}, parts: [
+        { partName: "1.1.1", contentType: "text/plain", headers: {}, body: "hi" },
+        { partName: "1.1.2", contentType: "text/html", headers: {}, body: "<p>hi</p>" },
+      ] },
+      { partName: "1.2", contentType: "application/pdf", name: "scan.pdf", size: 1234, headers: {} },
+      { partName: "1.3", contentType: "image/png", name: "", size: 10, headers: {} },
+      { partName: "1.4", contentType: "message/rfc822", name: "fwd.eml", size: 99, headers: {}, parts: [
+        { partName: "1.4.1", contentType: "application/pdf", name: "inner.pdf", size: 5, headers: {} },
+      ] },
+    ],
+  };
+  assert.deepEqual(plainAttachments(full), [
+    { partName: "1.2", name: "scan.pdf", contentType: "application/pdf", size: 1234 },
+    { partName: "1.3", name: "", contentType: "image/png", size: 10 },
+    { partName: "1.4", name: "fwd.eml", contentType: "message/rfc822", size: 99 },
+  ]);
+  assert.deepEqual(plainAttachments({ partName: "1", contentType: "text/plain", decryptionStatus: "none", headers: {} }), []);
+});
+
+test("getFull's tree is not used for encrypted or S/MIME messages, or without a decryption status", () => {
+  const pdfPart = { partName: "1.2", contentType: "application/pdf", name: "a.pdf", size: 1, headers: {} };
+  const tree = (decryptionStatus, parts = [pdfPart]) => ({ partName: "1", contentType: "multipart/mixed", decryptionStatus, headers: {}, parts });
+  assert.equal(plainAttachments(tree("skipped")), null);
+  assert.equal(plainAttachments(tree(undefined)), null);
+  assert.equal(plainAttachments(null), null);
+  const opaqueSigned = { partName: "1.1", contentType: "application/pkcs7-mime; smime-type=signed-data", name: "smime.p7m", size: 9, headers: {} };
+  assert.equal(plainAttachments(tree("none", [opaqueSigned])), null);
 });
 
 test("a message that is only S/MIME signed is indexed normally", async () => {
