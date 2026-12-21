@@ -69,7 +69,18 @@ Some Attachments are deliberately not indexed. The add-on decides before reading
 - `excluded_file_type`: the type is not in `file_types_allowed` (empty, the default, allows every type DocHound can extract) or is in `file_types_denied`. Types are extensions; `jpg`/`jpeg` and `tif`/`tiff` are one type each. Types DocHound can't extract at all are not Sightings.
 - `too_large`: bigger than `max_attachment_size` bytes (default 50 MiB).
 
-All of these are daemon settings, changed in the search tab under **What to skip**. `{"op": "status"}` reports `skipped` counts by reason, separately from the Job counts, and the toolbar button's tooltip shows them. Indexing a message again under new settings records its Sightings afresh, so an Attachment can stop being skipped, or start.
+All of these are daemon settings, changed in the search tab under **What to skip**. `{"op": "status"}` reports `skipped` counts by reason, separately from the Job counts, and the toolbar button's tooltip shows them. Indexing a message again under new settings records its Sightings afresh, so an Attachment can stop being skipped, or start. Raising the size limit or opting an Account in to encrypted mail therefore takes effect on the next **Index folder** of each folder.
+
+## Clean-up and Re-index
+
+The Index only holds mail that is still there. A Sighting with no Locations left is deleted, and a Blob with no Sightings left is deleted with its text; a queued Job of such a Blob is dropped with its staging file, and one already extracting finishes with its outcome discarded. The daemon operations:
+
+- `remove_location {account, message_id, folder}`: the message left the folder. Replies `location_removed` with how many `locations`, `sightings` and `blobs` went.
+- `move_location {account, message_id, folder, to_folder, to_account?}`: the message's Sightings swap one folder for another (and Account, if given). No duplicate Sighting, no bytes sent. Replies `location_moved {sightings}`.
+- `reconcile_folder {account, folder, message_ids, more, session?}`: these are all the messages in the folder; the others lose it as a Location. A big folder's Message-IDs go in batches: each but the last has `more: true`, the first reply is `reconcile_continues {session}`, and later batches carry the session. The last reply is `folder_reconciled` with the counts removed and the folder's remaining Skipped Sightings (`skipped`, kept small, with `has_more_skipped`).
+- `reconcile_message {account, message_id, folder, part_names}`: after indexing a message, the parts it now has Sightings for; its Sightings for other parts lose the folder. This is how an encrypted message's Skipped Sighting for its encrypted part gives way to its decrypted Attachments once the Account opts in, and the other way round if it opts out.
+
+The add-on deletes a message's Location on `messages.onDeleted` (a permanent delete) and moves it on `messages.onMoved`. Deleting to Trash arrives as a move, so a move into a folder whose `specialUse` includes `trash` removes the Location instead. **Index folder** is also the Re-index: it indexes every message again under the current settings, ending each with `reconcile_message`, then sends `reconcile_folder` with every Message-ID it saw, so messages deleted or moved while Thunderbird was closed disappear from search. A Re-index stopped by losing the native host does not reconcile.
 
 ## Installing on Linux
 
