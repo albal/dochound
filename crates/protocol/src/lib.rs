@@ -40,6 +40,50 @@ pub enum Request {
     UploadBlob(UploadBlob),
     RemoveLocation(RemoveLocation),
     TextSearch(TextSearch),
+    /// Settings: replies with the current [`Settings`].
+    GetSettings,
+    /// Settings: changes the fields given and replies with the result.
+    UpdateSettings(SettingsUpdate),
+}
+
+/// The daemon's settings, stored in the Index.
+///
+/// Later tickets add their own fields here (concurrency, size limit, file
+/// types, Immich endpoint); give each a serde default so stored settings
+/// from older versions still load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Tesseract language codes used for OCR, such as `eng` and `deu`.
+    pub ocr_languages: Vec<String>,
+    /// A PDF with fewer non-whitespace characters per page than this in its
+    /// own text is OCR'd.
+    pub text_density_threshold: u32,
+    /// The longest one Job may run, OCR included, in seconds.
+    pub job_timeout_secs: u64,
+    /// PDFs with more pages than this are not OCR'd; their Job fails.
+    pub ocr_page_cap: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            ocr_languages: vec!["eng".into()],
+            text_density_threshold: 50,
+            job_timeout_secs: 600,
+            ocr_page_cap: 200,
+        }
+    }
+}
+
+/// The settings to change; fields left out keep their value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsUpdate {
+    pub ocr_languages: Option<Vec<String>>,
+    pub text_density_threshold: Option<u32>,
+    pub job_timeout_secs: Option<u64>,
+    pub ocr_page_cap: Option<u32>,
 }
 
 /// An Account as the add-on identifies it.
@@ -176,6 +220,7 @@ pub enum Reply {
         results: Vec<SearchResult>,
         has_more: bool,
     },
+    Settings(Settings),
     Error {
         code: ErrorCode,
         message: String,
@@ -219,8 +264,11 @@ pub struct SearchResult {
     /// [`MATCH_START`] and [`MATCH_END`] so the page can escape the text
     /// before turning them into markup.
     pub snippet: String,
-    /// How the text was extracted, e.g. `pdftotext`.
+    /// How the text was extracted: `pdftotext`, `ocrmypdf` or `tesseract`.
     pub method: Option<String>,
+    /// OCR languages used, such as `eng+deu`; `None` when no OCR ran.
+    #[serde(default)]
+    pub language: Option<String>,
     /// The newest Sighting of the Blob.
     pub sighting: SightingSummary,
     /// How many other Sightings the Blob has.

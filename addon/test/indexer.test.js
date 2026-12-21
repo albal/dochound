@@ -180,19 +180,27 @@ test("a Blob whose Job failed is sent again", async () => {
   assert.equal(port.sent.filter((m) => m.op === "upload_blob").length, 1);
 });
 
-test("only PDFs are sent for now; other Attachments are left alone", async () => {
+test("PDFs and PNG, JPEG, WebP and TIFF images are sent; other Attachments are left alone", async () => {
+  const at = (partName, name, contentType) => ({ partName, name, contentType, bytes: new Uint8Array([1]) });
   const { indexer, port } = setup([
-    { partName: "1.2", name: "photo.png", contentType: "image/png", bytes: new Uint8Array([1, 2]) },
-    { partName: "1.3", name: "Statement.PDF", contentType: "application/octet-stream", bytes: new Uint8Array([3]) },
+    at("1.2", "photo.png", "image/png"),
+    at("1.3", "Statement.PDF", "application/octet-stream"),
+    at("1.4", "receipt.jpeg", "image/jpeg"),
+    at("1.5", "IMG_0042.JPG", "application/octet-stream"),
+    at("1.6", "fax.tif", "image/tiff"),
+    at("1.7", "screen.webp", "image/webp"),
+    at("1.8", "logo.svg", "image/svg+xml"),
+    at("1.9", "notes.txt", "text/plain"),
+    at("1.10", "animation.gif", "image/gif"),
   ]);
 
   const summary = await indexer.indexMessage(header());
 
   assert.deepEqual(
     port.sent.filter((m) => m.op === "record_sighting").map((m) => m.filename),
-    ["Statement.PDF"],
+    ["photo.png", "Statement.PDF", "receipt.jpeg", "IMG_0042.JPG", "fax.tif", "screen.webp"],
   );
-  assert.equal(summary.sightings, 1);
+  assert.equal(summary.sightings, 6);
 });
 
 test("a failed upload is reported and the message's other Attachments still go through", async () => {

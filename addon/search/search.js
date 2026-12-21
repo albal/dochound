@@ -43,10 +43,17 @@ async function openMessage(result, button) {
   }
 }
 
+// How the text was extracted, as shown on the card, e.g. "OCR (ocrmypdf, eng+deu)".
+function describeMethod({ method, language }) {
+  if (!method) return "";
+  if (method === "pdftotext") return "PDF text";
+  return `OCR (${[method, language].filter(Boolean).join(", ")})`;
+}
+
 function renderResult(result) {
   const card = cardTemplate.content.firstElementChild.cloneNode(true);
   card.querySelector(".filename").textContent = result.filename;
-  card.querySelector(".method").textContent = result.method ?? "";
+  card.querySelector(".method").textContent = describeMethod(result);
   renderSnippet(card.querySelector(".snippet"), result.snippet.replaceAll("\f", ""));
   card.querySelector(".message").textContent = describeMessage(result.sighting);
   const open = card.querySelector(".open");

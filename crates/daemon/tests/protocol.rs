@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use dochound_daemon::extract::{Extraction, Extractor, Pipeline};
+use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor, Pipeline};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
@@ -92,9 +92,14 @@ struct Counting {
 }
 
 impl Extractor for Counting {
-    fn extract(&self, file: &Path, mime: &str) -> Result<Extraction, String> {
+    fn extract(
+        &self,
+        file: &Path,
+        mime: &str,
+        opts: &ExtractOptions,
+    ) -> Result<Extraction, String> {
         self.runs.fetch_add(1, Ordering::SeqCst);
-        self.inner.extract(file, mime)
+        self.inner.extract(file, mime, opts)
     }
 }
 
