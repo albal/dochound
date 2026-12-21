@@ -528,3 +528,19 @@ fn the_add_ons_json_for_visual_search_and_immich_settings_is_understood() {
     let off = serde_json::to_value(Harness::new().visual_search_with("cat", SearchFilters::default())).unwrap();
     assert_eq!((off["result"].as_str(), off["code"].as_str()), (Some("error"), Some("visual_unavailable")));
 }
+
+#[test]
+fn re_extracting_with_visual_search_off_or_immich_down_keeps_the_embedding() {
+    let mut h = Harness::enabled();
+    let mut bytes = PNG.to_vec();
+    bytes.extend_from_slice(b"cat");
+    h.index(&bytes, "cat.png", "Al <al@example.com>");
+    h.settle();
+
+    h.immich(ImmichUpdate { enabled: Some(false), ..Default::default() });
+    h.upload(&bytes, true);
+    h.settle();
+    h.immich(ImmichUpdate { enabled: Some(true), ..Default::default() });
+    assert_eq!(h.visual().embedded, 1);
+    assert_eq!(h.visual_search("cat"), ["cat.png"]);
+}

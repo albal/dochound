@@ -422,7 +422,8 @@ impl Index {
     }
 
     /// Records that the Blob is an image, with its embedding from `model`
-    /// or, when there is none, why not.
+    /// or, when there is none, why not. A failure keeps any embedding the
+    /// Blob already has.
     pub fn store_embedding(
         &mut self,
         hash: &str,
@@ -437,7 +438,9 @@ impl Index {
             "INSERT INTO image_embeddings (blob_id, model, dim, vector, error)
              SELECT id, ?2, ?3, ?4, ?5 FROM blobs WHERE hash = ?1
              ON CONFLICT (blob_id) DO UPDATE SET model = excluded.model, dim = excluded.dim,
-                 vector = excluded.vector, error = excluded.error",
+                 vector = excluded.vector, error = excluded.error
+             -- A failure never replaces an embedding the Blob already has.
+             WHERE excluded.vector IS NOT NULL OR image_embeddings.vector IS NULL",
             params![hash, model, dim, vector, error],
         )?;
         Ok(())
