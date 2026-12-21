@@ -2,6 +2,7 @@
 
 import { accountKey } from "../core/indexer.js";
 import { describeSkipped } from "../core/jobs.js";
+import { newMailUpdate } from "../core/new-mail.js";
 import { buildFilters, folderPaths, othersLabel } from "../core/search-request.js";
 import { encryptedMailUpdate, EXTRACTABLE_TYPES, skipSettingsUpdate } from "../core/skips.js";
 
@@ -29,6 +30,7 @@ const maxSizeInput = document.getElementById("max-size");
 const allowedInput = document.getElementById("types-allowed");
 const deniedInput = document.getElementById("types-denied");
 const encryptedAccounts = document.getElementById("encrypted-accounts");
+const newMailAccounts = document.getElementById("new-mail-accounts");
 const skipSettingsStatus = document.getElementById("skip-settings-status");
 const accountSelect = document.getElementById("filter-account");
 const folderList = document.getElementById("folder-paths");
@@ -213,8 +215,8 @@ concurrencyInput.addEventListener("change", () => {
   if (Number.isInteger(n) && n >= 1) updateJobSettings({ concurrency: n });
 });
 
-// What to skip: the size limit, file types and the per-Account encrypted
-// mail opt-in.
+// What to skip: the size limit, file types and the per-Account opt-ins for
+// new mail and encrypted mail.
 
 /** Account keys and names, filled in by loadAccounts. */
 const accountNames = new Map();
@@ -235,16 +237,22 @@ function renderSkipSettings(settings) {
 
 function renderEncryptedAccounts() {
   if (!skipSettings) return;
-  encryptedAccounts.querySelectorAll("label").forEach((l) => l.remove());
+  renderAccountOptIns(newMailAccounts, "new_mail", newMailUpdate);
+  renderAccountOptIns(encryptedAccounts, "encrypted_mail", encryptedMailUpdate);
+}
+
+/** One checkbox per Account in `fieldset` for the opt-in `field`. */
+function renderAccountOptIns(fieldset, field, update) {
+  fieldset.querySelectorAll("label").forEach((l) => l.remove());
   for (const [key, name] of accountNames) {
     const box = Object.assign(document.createElement("input"), {
       type: "checkbox",
-      checked: !!skipSettings.accounts?.[key]?.encrypted_mail,
+      checked: !!skipSettings.accounts?.[key]?.[field],
     });
-    box.addEventListener("change", () => saveSkipSettings(encryptedMailUpdate(key, box.checked)));
+    box.addEventListener("change", () => saveSkipSettings(update(key, box.checked)));
     const label = document.createElement("label");
     label.append(box, ` ${name} (${key})`);
-    encryptedAccounts.append(label);
+    fieldset.append(label);
   }
 }
 

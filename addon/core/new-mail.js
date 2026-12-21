@@ -70,3 +70,8 @@ export function createNewMailWatcher({ messages, accounts, daemon, indexer, run 
     },
   };
 }
+
+/** The Settings update that opts one Account in to (or out of) indexing new mail. */
+export function newMailUpdate(accountKey, on) {
+  return { accounts: { [accountKey]: { new_mail: on } } };
+}

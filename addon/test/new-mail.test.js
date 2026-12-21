@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { createIndexer } from "../core/indexer.js";
-import { createNewMailWatcher } from "../core/new-mail.js";
+import { createNewMailWatcher, newMailUpdate } from "../core/new-mail.js";
 import { connectDaemon } from "../core/daemon-client.js";
 import { fakeAccountsApi, fakeMessagesApi, fakeNativePort } from "./fakes.js";
 
@@ -182,4 +182,9 @@ test("a paged list of new mail for an Account not opted in is closed without rea
 
   assert.deepEqual(ops(port, "record_sighting"), []);
   assert.equal(messages.openLists.size, 0);
+});
+
+test("the new mail opt-in is changed for one Account at a time", () => {
+  assert.deepEqual(newMailUpdate(WORK_KEY, true), { accounts: { [WORK_KEY]: { new_mail: true } } });
+  assert.deepEqual(newMailUpdate(HOME_KEY, false), { accounts: { [HOME_KEY]: { new_mail: false } } });
 });

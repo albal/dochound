@@ -29,4 +29,4 @@ mark { background: #ffe08a; color: inherit; }
 #skip-form .hint, #skip-form fieldset, #skip-settings-status { flex-basis: 100%; }
 #max-size { width: 6em; }
 .hint { color: GrayText; font-size: .9em; margin: .25rem 0; }
-#encrypted-accounts label { display: block; }
+#encrypted-accounts label, #new-mail-accounts label { display: block; }
