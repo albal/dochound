@@ -90,7 +90,17 @@ browser.runtime.onMessage.addListener((message) => {
     return getDaemon().request({
       op: "text_search",
       query: message.query,
+      filters: message.filters ?? {},
       offset: message.offset ?? 0,
+      limit: message.limit ?? 20,
+    });
+  }
+  if (message?.type === "list_sightings") {
+    return getDaemon().request({
+      op: "list_sightings",
+      hash: message.hash,
+      filters: message.filters ?? {},
+      offset: message.offset ?? 1,
       limit: message.limit ?? 20,
     });
   }
