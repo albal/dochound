@@ -1,8 +1,9 @@
 name: Release packages
 
 # Builds the .deb, .rpm and tarball for each Linux architecture with
-# packaging/linux/build-packages.sh, and the universal macOS disk image with
-# packaging/macos/build-dmg.sh, and attaches them to the GitHub release.
+# packaging/linux/build-packages.sh, the universal macOS disk image with
+# packaging/macos/build-dmg.sh, and the Thunderbird add-on (.xpi) with
+# packaging/addon/make-xpi.sh, and attaches them to the GitHub release.
 on:
   release:
     types: [published]
@@ -10,6 +11,7 @@ on:
   pull_request:
     paths:
       - packaging/**
+      - addon/manifest.json
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/release.yml
@@ -118,6 +120,41 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: dochound-macos-universal
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber
+
+  addon:
+    name: Thunderbird add-on (.xpi)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG || github.ref }}
+
+      - name: Check the tag matches the workspace version
+        if: env.TAG != ''
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - name: Build the add-on
+        run: packaging/addon/make-xpi.sh
+
+      - name: Checksums
+        run: cd dist && sha256sum *.xpi > SHA256SUMS-addon.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dochound-addon
           path: dist/*
           if-no-files-found: error
 

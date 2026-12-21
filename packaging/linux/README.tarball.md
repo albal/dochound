@@ -7,7 +7,9 @@ Install for your user (no root needed):
 This copies `dochound-shim`, `dochound-daemon` and `dochound-setup` to
 `~/.local/lib/dochound` (or `$DOCHOUND_PREFIX`), registers the native host
 for Thunderbird, and installs an optional systemd user service. Then install
-the DocHound add-on in Thunderbird.
+the DocHound add-on in Thunderbird: download `dochound-<version>.xpi` from the
+same release and, in **Tools → Add-ons and Themes**, choose **Install Add-on
+From File** from the gear menu.
 
 - **deb, rpm or tarball Thunderbird** reads the registration in
   `~/.mozilla/native-messaging-hosts`.
