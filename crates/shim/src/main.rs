@@ -55,12 +55,16 @@ fn run(paths: &Paths) -> io::Result<()> {
                         body: Request::UploadBlob(UploadBlob {
                             hash: chunk.hash,
                             mime: chunk.mime,
-                            staging,
+                            staging: staging.clone(),
                             force_ocr: chunk.force_ocr,
                             embed_only: chunk.embed_only,
                         }),
                     };
-                    relay.send(&to_json(&request))
+                    relay.deliver(&to_json(&request)).unwrap_or_else(|| {
+                        // No daemon will ever delete it, so no plaintext copy is left.
+                        uploads.delete_finished(&staging);
+                        unavailable(id)
+                    })
                 }
                 Err(e) => error(id, ErrorCode::BadRequest, e.to_string()),
             },
@@ -84,19 +88,25 @@ struct Relay<'a> {
 }
 
 impl Relay<'_> {
-    /// Sends one request and returns the daemon's reply, reconnecting once
-    /// if the daemon went away. Failures become error replies.
+    /// Sends one request and returns the daemon's reply, or an error reply
+    /// if the daemon is not available.
     fn send(&mut self, body: &[u8]) -> Vec<u8> {
+        self.deliver(body).unwrap_or_else(|| unavailable(request_id(body)))
+    }
+
+    /// Sends one request and returns the daemon's reply, reconnecting once
+    /// if the daemon went away. `None` if it could not be reached.
+    fn deliver(&mut self, body: &[u8]) -> Option<Vec<u8>> {
         for _attempt in 0..2 {
             match self.try_send(body) {
-                Ok(reply) => return reply,
+                Ok(reply) => return Some(reply),
                 Err(e) => {
                     self.stream = None;
                     eprintln!("dochound-shim: daemon connection failed: {e}");
                 }
             }
         }
-        error(request_id(body), ErrorCode::Unavailable, "the DocHound daemon is not available")
+        None
     }
 
     fn try_send(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
@@ -121,6 +131,10 @@ fn request_id(body: &[u8]) -> u64 {
         .ok()
         .and_then(|v| v.get("id")?.as_u64())
         .unwrap_or(0)
+}
+
+fn unavailable(id: u64) -> Vec<u8> {
+    error(id, ErrorCode::Unavailable, "the DocHound daemon is not available")
 }
 
 fn error(id: u64, code: ErrorCode, message: impl Into<String>) -> Vec<u8> {

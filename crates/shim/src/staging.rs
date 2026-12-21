@@ -1,7 +1,8 @@
 //! Writes Upload Blob chunks to `0600` staging files.
 //!
 //! The daemon deletes a staging file once its Job has run. Uploads the
-//! add-on never finished are deleted when the shim exits.
+//! add-on never finished are deleted when the shim exits, and a finished
+//! one the daemon could not be given is deleted at once.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -70,6 +71,11 @@ impl Uploads {
         let upload = self.open.remove(&chunk.hash).expect("present above");
         upload.file.sync_all()?;
         Ok(Some(upload.name))
+    }
+
+    /// Deletes the staging file of a finished upload the daemon never took.
+    pub fn delete_finished(&self, name: &str) {
+        let _ = fs::remove_file(self.dir.join(name));
     }
 
     fn create(&mut self) -> io::Result<Upload> {
