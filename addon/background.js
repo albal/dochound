@@ -7,6 +7,7 @@ import { createIndexer } from "./core/indexer.js";
 
 const NATIVE_HOST = "dochound";
 const MENU_INDEX = "dochound-index";
+const MENU_INDEX_FOLDER = "dochound-index-folder";
 const SEARCH_PAGE = "search/search.html";
 
 let daemon = null;
@@ -25,37 +26,34 @@ const indexer = createIndexer({
   daemon: { request: (body) => getDaemon().request(body) },
 });
 
-/** Every message in a MessageList, following its continuation pages. */
-async function* allMessages(list) {
-  let page = list;
-  for (;;) {
-    yield* page.messages;
-    if (!page.id) return;
-    page = await browser.messages.continueList(page.id);
-  }
+/**
+ * Runs one indexing action and reports it on the toolbar button. Runs one
+ * at a time, so a second click waits rather than interleaving uploads.
+ */
+let running = Promise.resolve();
+function runIndexing(what, action) {
+  running = running.then(() => indexAndReport(what, action));
+  return running;
 }
 
-async function indexSelected(selectedMessages) {
-  const total = { messages: 0, sightings: 0, indexed: 0, failed: 0 };
+async function indexAndReport(what, action) {
   await browser.action.setBadgeText({ text: "…" });
+  let total;
   try {
-    for await (const header of allMessages(selectedMessages)) {
-      const summary = await indexer.indexMessage(header);
-      total.messages++;
-      total.sightings += summary.sightings;
-      total.indexed += summary.indexed;
-      total.failed += summary.failed.length;
-      for (const f of summary.failed) console.warn(`DocHound: ${f.filename}: ${f.error}`);
-    }
+    total = await action();
   } catch (e) {
-    console.error("DocHound: indexing stopped:", e);
-    total.failed++;
+    console.error(`DocHound: indexing ${what} stopped:`, e);
+    await browser.action.setBadgeText({ text: "!" });
+    await browser.action.setTitle({ title: `DocHound: indexing ${what} stopped: ${e.message}` });
+    return;
   }
+  for (const f of total.failed) console.warn(`DocHound: ${f.filename}: ${f.error}`);
   // TODO(#5): replace with the status badge driven by Job counts.
-  await browser.action.setBadgeText({ text: total.failed ? "!" : "" });
+  await browser.action.setBadgeText({ text: total.failed.length ? "!" : "" });
   await browser.action.setTitle({
-    title: `DocHound: ${total.indexed} of ${total.sightings} attachments indexed from ${total.messages} messages` +
-      (total.failed ? `, ${total.failed} failed (see the error console)` : ""),
+    title: `DocHound: ${what}: ${total.indexed} of ${total.sightings} attachments indexed ` +
+      `from ${total.messages} messages, ${total.uploaded} sent` +
+      (total.failed.length ? `, ${total.failed.length} failed (see the error console)` : ""),
   });
 }
 
@@ -65,10 +63,23 @@ function openSearchTab() {
 
 browser.runtime.onInstalled.addListener(() => {
   browser.menus.create({ id: MENU_INDEX, title: "Index with DocHound", contexts: ["message_list"] });
+  browser.menus.create({ id: MENU_INDEX_FOLDER, title: "Index folder", contexts: ["folder_pane"] });
 });
 
+/** Folders that hold their own messages; virtual, unified and tag folders only mirror others. */
+function isRealFolder(folder) {
+  return !folder.isVirtual && !folder.isUnified && !folder.isTag;
+}
+
 browser.menus.onClicked.addListener((info) => {
-  if (info.menuItemId === MENU_INDEX && info.selectedMessages) indexSelected(info.selectedMessages);
+  if (info.menuItemId === MENU_INDEX && info.selectedMessages) {
+    runIndexing("selected messages", () => indexer.indexList(info.selectedMessages));
+  }
+  if (info.menuItemId === MENU_INDEX_FOLDER) {
+    for (const folder of (info.selectedFolders ?? []).filter(isRealFolder)) {
+      runIndexing(folder.name ?? folder.path, () => indexer.indexFolder(folder));
+    }
+  }
 });
 
 browser.action.onClicked.addListener(openSearchTab);
