@@ -17,7 +17,7 @@ DocHound makes the text inside email attachments searchable from inside Thunderb
 
 ## Building and testing
 
-You need Rust (1.88 or later), Node 22 or later, and the extraction tools the daemon runs: `pdftotext` and `pdfinfo` from poppler, `ocrmypdf`, `tesseract` and Ghostscript (`gs`). On Debian and Ubuntu: `apt install poppler-utils ocrmypdf tesseract-ocr ghostscript`, plus a `tesseract-ocr-<lang>` package for each extra OCR language. On macOS: `brew install poppler ocrmypdf tesseract ghostscript`. The daemon tests run the real tools on the samples in `testdata/`; `scripts/make-testdata.py` regenerates them.
+You need Rust (1.89 or later), Node 22 or later, and the extraction tools the daemon runs: `pdftotext` and `pdfinfo` from poppler, `ocrmypdf`, `tesseract` and Ghostscript (`gs`). On Debian and Ubuntu: `apt install poppler-utils ocrmypdf tesseract-ocr ghostscript`, plus a `tesseract-ocr-<lang>` package for each extra OCR language. On macOS: `brew install poppler ocrmypdf tesseract ghostscript`. The daemon tests run the real tools on the samples in `testdata/`; `scripts/make-testdata.py` regenerates them.
 
 ```sh
 cargo build --workspace
