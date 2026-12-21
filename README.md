@@ -12,6 +12,7 @@ DocHound makes the text inside email attachments searchable from inside Thunderb
 | `addon/` | The Thunderbird add-on (Manifest V3); `addon/core/` is the indexing core, plain ES modules |
 | `testdata/` | Sample attachments used by the daemon tests |
 | `packaging/linux/` | `.deb`/`.rpm` (nFPM), tarball, `dochound-setup`, the systemd user unit |
+| `packaging/macos/` | The universal disk image (`.dmg`): its installer, uninstaller and the `dochound-host` PATH wrapper |
 | `packaging/test/` | Tests for the packaging scripts, run by `npm test` |
 | `scripts/` | Development helpers |
 
@@ -29,6 +30,12 @@ npm test                   # add-on indexing core and the packaging scripts, wit
 Run one Rust test file with `cargo test -p dochound-daemon --test protocol` (or `--test ocr`), or one JS file with `node --test addon/test/indexer.test.js`.
 
 v1 targets Linux. The code also builds and its tests pass on macOS, for development.
+
+## Release packages
+
+Publishing a GitHub release runs `.github/workflows/release.yml`, which attaches to it a `.deb`, a `.rpm` and a tarball for amd64 and arm64 (`packaging/linux/build-packages.sh`) and a universal macOS disk image (`packaging/macos/build-dmg.sh`), each with SHA-256 checksums. The release's tag must be the workspace version in `Cargo.toml`, with or without a leading `v`. Pull requests that change the packaging build the same files without attaching them.
+
+The macOS disk image is not signed or notarized, so its installer is opened with Control-click → **Open**; it installs to `~/.local/lib/dochound` and clears the quarantine flag on what it installs. Thunderbird started from the Dock gets a `PATH` without Homebrew, so the registered host is `dochound-host`, which adds `/opt/homebrew/bin`, `/usr/local/bin` and `/opt/local/bin` to the end of `PATH` before starting the shim. There is no Windows build: the shim and daemon use Unix sockets and Unix process control (see PRD section 2, Phase 2).
 
 ## Trying it in Thunderbird (development)
 

@@ -1,7 +1,8 @@
 name: Release packages
 
-# Builds the .deb, .rpm and tarball for each architecture with
-# packaging/linux/build-packages.sh and attaches them to the GitHub release.
+# Builds the .deb, .rpm and tarball for each Linux architecture with
+# packaging/linux/build-packages.sh, and the universal macOS disk image with
+# packaging/macos/build-dmg.sh, and attaches them to the GitHub release.
 on:
   release:
     types: [published]
@@ -23,9 +24,11 @@ permissions:
 
 env:
   NFPM_VERSION: "2.49.2"
+  # The release to attach to; empty when only building.
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
-  packages:
+  linux:
     name: Linux packages (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -39,15 +42,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+          ref: ${{ env.TAG || github.ref }}
 
       - name: Check the tag matches the workspace version
-        if: github.event_name == 'release' || inputs.tag != ''
+        if: env.TAG != ''
         run: |
-          tag='${{ github.event.release.tag_name || inputs.tag }}'
           version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          if [ "${tag#v}" != "$version" ]; then
-            echo "::error::tag $tag does not match Cargo.toml version $version"
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version"
             exit 1
           fi
 
@@ -78,7 +80,49 @@ jobs:
           if-no-files-found: error
 
       - name: Attach to release
-        if: github.event_name == 'release' || inputs.tag != ''
+        if: env.TAG != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload '${{ github.event.release.tag_name || inputs.tag }}' dist/* --clobber
+        run: gh release upload "$TAG" dist/* --clobber
+
+  macos:
+    name: macOS disk image (universal)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG || github.ref }}
+
+      - name: Check the tag matches the workspace version
+        if: env.TAG != ''
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Build disk image
+        run: packaging/macos/build-dmg.sh
+
+      - name: Checksums
+        run: cd dist && shasum -a 256 *.dmg > SHA256SUMS-macos.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dochound-macos-universal
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber
