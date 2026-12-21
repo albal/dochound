@@ -85,6 +85,15 @@ async function indexAndReport(what, action) {
     `DocHound: ${what}: ${total.sightings} attachments in ${total.messages} messages, ` +
       `${total.skipped} skipped, ${total.uploaded} sent for extraction, ${total.failed.length} could not be read`,
   );
+  if (total.removed) {
+    const { locations, sightings, blobs } = total.removed;
+    const s = total.stillSkipped;
+    console.info(
+      `DocHound: ${what}: removed ${locations} Locations of messages no longer there ` +
+        `(${sightings} attachments, ${blobs} no longer searchable); ` +
+        `still skipped: ${s.encrypted} encrypted, ${s.too_large} too large, ${s.excluded_file_type} excluded`,
+    );
+  }
   // The badge now follows the Jobs this queued.
   await statusPoller.kick();
 }
@@ -115,6 +124,32 @@ browser.menus.onClicked.addListener((info) => {
       runIndexing(folder.name ?? folder.path, () => indexer.indexFolder(folder));
     }
   }
+});
+
+/**
+ * Keeps the Index in step with deletes and moves made while Thunderbird
+ * runs. Queued behind any indexing, so a message indexed and then moved is
+ * moved in that order.
+ */
+function runCleanup(what, action) {
+  running = running.then(async () => {
+    try {
+      const total = await action();
+      for (const f of total.failed) console.warn(`DocHound: ${what}: ${f.filename}: ${f.error}`);
+    } catch (e) {
+      console.warn(`DocHound: ${what} stopped:`, e.message);
+    }
+  });
+  return running;
+}
+
+// A permanent delete. Deleting to Trash arrives as a move.
+browser.messages.onDeleted.addListener((list) => {
+  runCleanup("deleted messages", () => indexer.removeMessages(list)).then(() => statusPoller.kick());
+});
+
+browser.messages.onMoved.addListener((before, after) => {
+  runCleanup("moved messages", () => indexer.moveMessages(before, after)).then(() => statusPoller.kick());
 });
 
 browser.action.onClicked.addListener(openSearchTab);

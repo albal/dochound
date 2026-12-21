@@ -152,7 +152,7 @@ test("for a Blob the daemon already knows, only the Sighting is sent and no byte
 
   assert.deepEqual(
     port.sent.map((m) => m.op),
-    ["get_settings", "check_blob", "record_sighting"],
+    ["get_settings", "check_blob", "record_sighting", "reconcile_message"],
   );
   assert.equal(port.sent[1].hash, SHA256_OF_ABC);
   assert.deepEqual(summary, { sightings: 1, skipped: 0, uploaded: 0, indexed: 1, failed: [] });
@@ -165,7 +165,7 @@ test("for an unknown Blob, the add-on checks first, records the Sighting, then s
 
   assert.deepEqual(
     port.sent.map((m) => m.op),
-    ["get_settings", "check_blob", "record_sighting", "upload_blob"],
+    ["get_settings", "check_blob", "record_sighting", "upload_blob", "reconcile_message"],
   );
 });
 
@@ -271,7 +271,16 @@ test("Index folder pages through the whole folder and queues every Attachment", 
   );
   assert.ok(sightings.every((m) => m.folder === "/[Gmail]/All Mail"));
   assert.equal(messages.openLists.size, 0, "every page was fetched");
-  assert.deepEqual(summary, { messages: 250, sightings: 250, skipped: 0, uploaded: 250, indexed: 250, failed: [] });
+  assert.deepEqual(summary, {
+    messages: 250,
+    sightings: 250,
+    skipped: 0,
+    uploaded: 250,
+    indexed: 250,
+    failed: [],
+    removed: { locations: 0, sightings: 0, blobs: 0 },
+    stillSkipped: { encrypted: 0, too_large: 0, excluded_file_type: 0 },
+  });
 });
 
 test("a PDF in several messages of a folder is sent once", async () => {
@@ -298,11 +307,12 @@ test("re-indexing an already-indexed folder sends no bytes again", async () => {
   assert.equal(summary.uploaded, 0);
 });
 
-test("an empty folder indexes nothing", async () => {
+test("an empty folder indexes nothing, and is only reconciled", async () => {
   const { indexer, port } = folderSetup(0, distinct);
   const summary = await indexer.indexFolder(ALL_MAIL);
-  assert.equal(port.sent.length, 0, "not even the settings are read");
-  assert.deepEqual(summary, { messages: 0, sightings: 0, skipped: 0, uploaded: 0, indexed: 0, failed: [] });
+  assert.deepEqual(port.sent.map((m) => m.op), ["reconcile_folder"], "not even the settings are read");
+  assert.equal(summary.messages, 0);
+  assert.equal(summary.sightings, 0);
 });
 
 test("a message whose Attachments can't be listed is reported and the folder carries on", async () => {

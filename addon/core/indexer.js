@@ -4,6 +4,14 @@
 // already know the Blob (ADR-0001). A skipped Attachment is recorded as a
 // Skipped Sighting and its bytes are never read.
 //
+// It also keeps the Index in step with the mail: a deleted message loses its
+// Location, a moved one has its Location moved, and indexing a folder ends
+// with Reconcile folder, which removes the Locations of messages no longer in
+// it. Indexing a message again re-decides every skip under the current
+// settings and ends with Reconcile message, so Sightings for parts the
+// message no longer has (such as the encrypted placeholder after an opt-in)
+// go.
+//
 // It depends only on injected interfaces, so tests can fake them:
 // - `messages`: `getFull(id, {decrypt})`, `listAttachments(id)`,
 //   `getAttachmentFile(id, partName)`, `list(folderId)`, `continueList(listId)`
@@ -17,6 +25,9 @@ import { encryptedPart, fileTypeOf, skipReason } from "./skips.js";
 
 /** Raw bytes per Upload Blob chunk (about 683 KB once base64-encoded). */
 export const CHUNK_SIZE = 512 * 1024;
+
+/** Most bytes of Message-IDs (as JSON) in one Reconcile folder batch. */
+export const RECONCILE_BATCH_BYTES = 1024 * 1024;
 
 /**
  * The Account key: the default identity's email address plus the account
@@ -84,6 +95,14 @@ export function createIndexer({ messages, accounts, daemon }) {
     return settings;
   }
 
+  /**
+   * Tells the daemon which parts of a message in a folder have Sightings
+   * now, so its Sightings for any other part lose that folder.
+   */
+  function reconcileMessage(account, message_id, folder, partNames) {
+    return daemon.request({ op: "reconcile_message", account, message_id, folder: folder.path, part_names: partNames });
+  }
+
   async function indexMessage(header, settings) {
     const account = await accountFor(header.folder.accountId);
     const { message_id, synthetic } = await messageIdOf(header);
@@ -117,6 +136,7 @@ export function createIndexer({ messages, accounts, daemon }) {
       const reason = skipReason({ attachment: part, encrypted: true, account: account.key }, settings);
       if (reason) {
         await recordSkip(part, reason);
+        await reconcileMessage(account, message_id, header.folder, [part.partName]);
         return summary;
       }
     }
@@ -146,6 +166,8 @@ export function createIndexer({ messages, accounts, daemon }) {
         summary.failed.push({ filename: attachment.name, error: e.message });
       }
     }
+    // An Attachment that failed is still part of the message, so it is named too.
+    await reconcileMessage(account, message_id, header.folder, attachments.map((a) => a.partName));
     return summary;
   }
 
@@ -154,11 +176,13 @@ export function createIndexer({ messages, accounts, daemon }) {
    * draining all its pages. A message that fails is reported under its
    * Message-ID and the rest carry on; losing the native host stops the run.
    */
-  async function indexList(list) {
+  async function indexList(list, { messageIds } = {}) {
     const total = { messages: 0, sightings: 0, skipped: 0, uploaded: 0, indexed: 0, failed: [] };
     let settings = null;
     for await (const header of allMessages(messages, list)) {
       total.messages++;
+      // Collected before indexing: a message that fails is still in the folder.
+      messageIds?.push((await messageIdOf(header)).message_id);
       try {
         // Read once per run, when there is a message to index.
         settings ??= await currentSettings();
@@ -176,17 +200,119 @@ export function createIndexer({ messages, accounts, daemon }) {
     return total;
   }
 
+  /**
+   * Reconcile folder: sends every Message-ID now in the folder, in batches
+   * of at most RECONCILE_BATCH_BYTES, and returns the daemon's final reply.
+   */
+  async function reconcileFolder(folder, messageIds) {
+    const account = await accountFor(folder.accountId);
+    const base = { op: "reconcile_folder", account, folder: folder.path };
+    let session;
+    let batch = [];
+    let size = 2;
+    const send = async (more) => {
+      const body = { ...base, message_ids: batch, more };
+      if (session !== undefined) body.session = session;
+      const reply = await daemon.request(body);
+      if (more) session = reply.session;
+      batch = [];
+      size = 2;
+      return reply;
+    };
+    for (const id of messageIds) {
+      const bytes = JSON.stringify(id).length + 1;
+      if (batch.length && size + bytes > RECONCILE_BATCH_BYTES) await send(true);
+      batch.push(id);
+      size += bytes;
+    }
+    return send(false);
+  }
+
+  /** For each pair of a message's header before and after an event, in order. */
+  async function* pairs(before, after) {
+    const later = allMessages(messages, after);
+    for await (const header of allMessages(messages, before)) {
+      const next = await later.next();
+      if (next.done) return;
+      yield [header, next.value];
+    }
+  }
+
+  /** Runs `action` on each message, collecting failures; losing the native host stops the run. */
+  async function eachMessage(items, action) {
+    const total = { messages: 0, failed: [] };
+    for await (const item of items) {
+      total.messages++;
+      try {
+        await action(item);
+      } catch (e) {
+        if (isUnavailable(e)) throw e;
+        const header = Array.isArray(item) ? item[0] : item;
+        total.failed.push({ filename: header.headerMessageId, error: e.message });
+      }
+    }
+    return total;
+  }
+
+  async function removeLocation(header) {
+    const account = await accountFor(header.folder.accountId);
+    const { message_id } = await messageIdOf(header);
+    await daemon.request({ op: "remove_location", account, message_id, folder: header.folder.path });
+  }
+
   return {
     indexList,
 
     /**
-     * Index folder: indexes every message in a MailFolder (from the folder
-     * pane menu), paging through the whole folder. Subfolders are not included.
+     * Index folder, which is also its Re-index: indexes every message in a
+     * MailFolder (from the folder pane menu), paging through the whole
+     * folder, then reconciles the folder with every Message-ID in it, so
+     * messages deleted or moved while Thunderbird was closed lose their
+     * Location. Every Skipped Sighting is decided again under the current
+     * settings as its message is indexed. Subfolders are not included. A
+     * run stopped by losing the native host does not reconcile.
      * @returns {Promise<{messages: number, sightings: number, skipped: number,
-     *   uploaded: number, indexed: number, failed: {filename: string, error: string}[]}>}
+     *   uploaded: number, indexed: number, failed: {filename: string, error: string}[],
+     *   removed: {locations: number, sightings: number, blobs: number},
+     *   stillSkipped: {encrypted: number, too_large: number, excluded_file_type: number}}>}
+     *   `removed` is what Reconcile folder removed; `stillSkipped` counts the
+     *   folder's Skipped Sightings left afterwards, as far as the reply lists them.
      */
     async indexFolder(folder) {
-      return indexList(await messages.list(folder.id));
+      const messageIds = [];
+      const total = await indexList(await messages.list(folder.id), { messageIds });
+      const reply = await reconcileFolder(folder, messageIds);
+      total.removed = { locations: reply.locations, sightings: reply.sightings, blobs: reply.blobs };
+      total.stillSkipped = { encrypted: 0, too_large: 0, excluded_file_type: 0 };
+      for (const s of reply.skipped ?? []) total.stillSkipped[s.skip_reason]++;
+      return total;
+    },
+
+    /**
+     * For `messages.onDeleted` (a permanent delete): each message in the
+     * MessageList loses its folder as a Location.
+     * @returns {Promise<{messages: number, failed: {filename: string, error: string}[]}>}
+     */
+    async removeMessages(list) {
+      return eachMessage(allMessages(messages, list), removeLocation);
+    },
+
+    /**
+     * For `messages.onMoved`: the MessageLists before and after the move,
+     * paired by position. Each message's Location moves with it, without
+     * reading the message again. A move into Trash is how Thunderbird
+     * deletes, so the message loses its Location instead.
+     * @returns {Promise<{messages: number, failed: {filename: string, error: string}[]}>}
+     */
+    async moveMessages(before, after) {
+      return eachMessage(pairs(before, after), async ([from, to]) => {
+        if (to.folder.specialUse?.includes("trash")) return removeLocation(from);
+        const account = await accountFor(from.folder.accountId);
+        const { message_id } = await messageIdOf(from);
+        const body = { op: "move_location", account, message_id, folder: from.folder.path, to_folder: to.folder.path };
+        if (to.folder.accountId !== from.folder.accountId) body.to_account = await accountFor(to.folder.accountId);
+        await daemon.request(body);
+      });
     },
 
     /**

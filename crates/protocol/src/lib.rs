@@ -655,6 +655,26 @@ mod tests {
     }
 
     #[test]
+    fn clean_up_requests_parse_as_the_addon_sends_them() {
+        use super::{Envelope, Request};
+        let parse = |json: &str| serde_json::from_str::<Envelope<Request>>(json).unwrap().body;
+        let account = r#""account":{"key":"al@example.com/imap","id_hint":"account1"}"#;
+
+        match parse(&format!(r#"{{"id":1,"op":"reconcile_folder",{account},"folder":"/INBOX","message_ids":["a@x"],"more":false}}"#)) {
+            Request::ReconcileFolder(r) => assert_eq!((r.message_ids, r.more, r.session), (vec!["a@x".to_string()], false, None)),
+            other => panic!("{other:?}"),
+        }
+        match parse(&format!(r#"{{"id":2,"op":"reconcile_message",{account},"message_id":"a@x","folder":"/INBOX","part_names":["1.2"]}}"#)) {
+            Request::ReconcileMessage(r) => assert_eq!(r.part_names, vec!["1.2"]),
+            other => panic!("{other:?}"),
+        }
+        match parse(&format!(r#"{{"id":3,"op":"move_location",{account},"message_id":"a@x","folder":"/INBOX","to_folder":"/Archive"}}"#)) {
+            Request::MoveLocation(m) => assert_eq!((m.to_folder.as_str(), m.to_account), ("/Archive", None)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn addon_manifest_uses_the_same_addon_id() {
         let manifest = include_str!("../../../addon/manifest.json");
         assert!(manifest.contains(&format!("\"id\": \"{}\"", super::ADDON_ID)));

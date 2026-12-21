@@ -35,6 +35,10 @@ export function fakeMessagesApi(store, { folders = {}, pageSize = 100 } = {}) {
     read,
     /** Message lists still open; a caller that drains them leaves none. */
     openLists: lists,
+    /** A MessageList of these headers, paged like `list`, as events hand them out. */
+    listOf(headers) {
+      return page(headers);
+    },
     async getFull(id, { decrypt: wantDecrypt = true } = {}) {
       const m = store[id];
       if (wantDecrypt) decrypt(id);
@@ -229,6 +233,13 @@ function defaultReply(message, uploads, known, settings) {
       };
     case "remove_location":
       return { result: "location_removed", locations: 1, sightings: 0, blobs: 0 };
+    case "reconcile_message":
+      return { result: "location_removed", locations: 0, sightings: 0, blobs: 0 };
+    case "move_location":
+      return { result: "location_moved", sightings: 1 };
+    case "reconcile_folder":
+      if (message.more) return { result: "reconcile_continues", session: message.session ?? 1 };
+      return { result: "folder_reconciled", locations: 0, sightings: 0, blobs: 0, skipped: [], has_more_skipped: false };
     case "text_search":
       return { result: "search_results", results: [], has_more: false };
     default:
