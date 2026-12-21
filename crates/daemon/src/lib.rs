@@ -11,7 +11,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
-use dochound_protocol::{CheckBlob, ErrorCode, JobState, RecordSighting, Reply, Request, UploadBlob};
+use dochound_protocol::{
+    CheckBlob, ErrorCode, JobState, RecordSighting, RemoveLocation, Reply, Request, UploadBlob,
+};
 use sha2::{Digest, Sha256};
 
 pub mod extract;
@@ -49,6 +51,7 @@ impl Daemon {
             Request::CheckBlob(c) => self.check_blob(&c),
             Request::RecordSighting(s) => self.record_sighting(&s),
             Request::UploadBlob(u) => self.upload_blob(&u),
+            Request::RemoveLocation(r) => self.remove_location(&r),
             Request::TextSearch(q) => self
                 .index()
                 .text_search(&q.query, q.offset, q.limit.clamp(1, 100))
@@ -81,6 +84,20 @@ impl Daemon {
         }
         let created = self.index().record_sighting(s).map_err(internal)?;
         Ok(Reply::SightingRecorded { created })
+    }
+
+    fn remove_location(&self, r: &RemoveLocation) -> Result<Reply, Reply> {
+        if r.account.key.is_empty() || r.message_id.is_empty() || r.folder.is_empty() {
+            return Err(Reply::error(
+                ErrorCode::BadRequest,
+                "account key, message_id and folder are required",
+            ));
+        }
+        let (locations, sightings) = self
+            .index()
+            .remove_location(&r.account.key, &r.message_id, &r.folder)
+            .map_err(internal)?;
+        Ok(Reply::LocationRemoved { locations, sightings })
     }
 
     /// Checks the staged bytes against the hash, then runs the Job.

@@ -38,6 +38,7 @@ pub enum Request {
     CheckBlob(CheckBlob),
     RecordSighting(RecordSighting),
     UploadBlob(UploadBlob),
+    RemoveLocation(RemoveLocation),
     TextSearch(TextSearch),
 }
 
@@ -83,6 +84,21 @@ pub struct RecordSighting {
     #[serde(default)]
     pub date: i64,
     /// Folder path of the Location.
+    pub folder: String,
+}
+
+/// Remove Location: the message is no longer in this folder. Every Sighting
+/// of the message (one per part) loses the Location, and a Sighting with no
+/// Locations left is deleted. A Location nobody has is not an error.
+///
+/// The rest of the clean-up cascade (deleting a Blob with no Sightings left,
+/// with its text) comes with ticket #9; until then such a Blob is simply
+/// never a search result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoveLocation {
+    pub account: Account,
+    pub message_id: String,
+    /// Folder path of the Location, as recorded by Record Sighting.
     pub folder: String,
 }
 
@@ -150,6 +166,12 @@ pub enum Reply {
         #[serde(default)]
         error: Option<String>,
     },
+    LocationRemoved {
+        /// How many Locations were removed (one per Sighting of the message).
+        locations: u32,
+        /// How many Sightings were deleted because no Locations were left.
+        sightings: u32,
+    },
     SearchResults {
         results: Vec<SearchResult>,
         has_more: bool,
@@ -212,6 +234,8 @@ pub const MATCH_END: char = '\u{3}';
 pub struct SightingSummary {
     pub account: Account,
     pub message_id: String,
+    /// True when `message_id` is a Synthetic Message-ID: Open Message must
+    /// then find the message by a header search.
     pub synthetic: bool,
     pub subject: String,
     pub author: String,

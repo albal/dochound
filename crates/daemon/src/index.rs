@@ -145,6 +145,42 @@ impl Index {
         Ok(existing.is_none())
     }
 
+    /// Removes a folder from every Sighting of one message and deletes the
+    /// Sightings left with no Location. Returns how many Locations and
+    /// Sightings went.
+    pub fn remove_location(
+        &mut self,
+        account_key: &str,
+        message_id: &str,
+        folder: &str,
+    ) -> Result<(u32, u32)> {
+        let tx = self.conn.transaction()?;
+        let locations = tx.execute(
+            "DELETE FROM locations WHERE folder = ?3 AND sighting_id IN (
+                 SELECT id FROM sightings WHERE account_key = ?1 AND message_id = ?2)",
+            params![account_key, message_id, folder],
+        )?;
+        let hashes: Vec<String> = tx
+            .prepare(
+                "SELECT DISTINCT hash FROM sightings s
+                 WHERE account_key = ?1 AND message_id = ?2 AND hash IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.sighting_id = s.id)",
+            )?
+            .query_map(params![account_key, message_id], |r| r.get(0))?
+            .collect::<Result<_>>()?;
+        let sightings = tx.execute(
+            "DELETE FROM sightings
+             WHERE account_key = ?1 AND message_id = ?2
+               AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.sighting_id = sightings.id)",
+            params![account_key, message_id],
+        )?;
+        for hash in &hashes {
+            refresh_filenames(&tx, hash)?;
+        }
+        tx.commit()?;
+        Ok((locations as u32, sightings as u32))
+    }
+
     pub fn blob(&self, hash: &str) -> Result<Option<BlobRecord>> {
         self.conn
             .query_row(

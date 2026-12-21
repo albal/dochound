@@ -9,7 +9,7 @@ use dochound_daemon::extract::{Extraction, Extractor, Pipeline};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
-    Account, CheckBlob, ErrorCode, JobState, Reply, Request, RecordSighting, SearchResult,
+    Account, CheckBlob, ErrorCode, JobState, RecordSighting, RemoveLocation, Reply, Request, SearchResult,
     TextSearch, UploadBlob, MATCH_END, MATCH_START,
 };
 use sha2::{Digest, Sha256};
@@ -448,4 +448,121 @@ fn re_indexing_a_folder_sends_no_bytes_and_adds_no_sightings() {
     let results = h.search("parking");
     assert_eq!(results[0].other_sightings, 1);
     assert_eq!(results[0].sighting.folders, vec!["INBOX"]);
+}
+
+// Synthetic Message-IDs and Remove Location (Open Message, ticket #8).
+
+fn remove_location(h: &Harness, message_id: &str, folder: &str) -> Reply {
+    h.daemon.handle(Request::RemoveLocation(RemoveLocation {
+        account: Account { key: "al@example.com/imap".into(), id_hint: None },
+        message_id: message_id.into(),
+        folder: folder.into(),
+    }))
+}
+
+#[test]
+fn a_synthetic_message_id_is_marked_synthetic_in_search_results() {
+    let mut h = Harness::new();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    h.record(RecordSighting {
+        message_id: "synthetic:0123abcd".into(),
+        synthetic: true,
+        ..sighting(&hash, "pcn.pdf")
+    });
+    h.upload(NATIVE_TEXT_PDF);
+
+    let results = h.search("parking");
+    assert_eq!(results[0].sighting.message_id, "synthetic:0123abcd");
+    assert!(results[0].sighting.synthetic);
+}
+
+#[test]
+fn removing_one_location_of_a_gmail_message_keeps_its_other_labels() {
+    let mut h = Harness::new();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    for folder in ["INBOX", "[Gmail]/All Mail", "Receipts"] {
+        h.record(RecordSighting { folder: folder.into(), ..sighting(&hash, "pcn.pdf") });
+    }
+    h.upload(NATIVE_TEXT_PDF);
+
+    assert_eq!(
+        remove_location(&h, "parking-fine@council.example", "INBOX"),
+        Reply::LocationRemoved { locations: 1, sightings: 0 }
+    );
+
+    let results = h.search("parking");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].sighting.folders, vec!["Receipts", "[Gmail]/All Mail"]);
+}
+
+#[test]
+fn removing_the_last_location_removes_the_sighting_from_search() {
+    let mut h = Harness::new();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    h.record(sighting(&hash, "pcn.pdf"));
+    h.record(RecordSighting { part_name: "1.3".into(), ..sighting(&hash, "copy.pdf") });
+    h.record(RecordSighting { message_id: "fwd@home.example".into(), ..sighting(&hash, "pcn.pdf") });
+    h.upload(NATIVE_TEXT_PDF);
+
+    assert_eq!(
+        remove_location(&h, "parking-fine@council.example", "INBOX"),
+        Reply::LocationRemoved { locations: 2, sightings: 2 },
+        "every part of the message loses the Location"
+    );
+
+    let results = h.search("parking");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].sighting.message_id, "fwd@home.example");
+    assert_eq!(results[0].other_sightings, 0);
+
+    remove_location(&h, "fwd@home.example", "INBOX");
+    assert!(h.search("parking").is_empty(), "a Blob with no Sightings left is not a result");
+}
+
+#[test]
+fn a_sighting_whose_last_location_was_removed_can_be_recorded_again() {
+    let mut h = Harness::new();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    h.record(sighting(&hash, "pcn.pdf"));
+    h.upload(NATIVE_TEXT_PDF);
+    remove_location(&h, "parking-fine@council.example", "INBOX");
+
+    assert_eq!(h.record(sighting(&hash, "pcn.pdf")), Reply::SightingRecorded { created: true });
+    assert_eq!(h.search("parking").len(), 1);
+}
+
+#[test]
+fn removing_a_location_nobody_has_is_harmless() {
+    let mut h = Harness::new();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    h.record(sighting(&hash, "pcn.pdf"));
+    h.upload(NATIVE_TEXT_PDF);
+
+    assert_eq!(
+        remove_location(&h, "parking-fine@council.example", "Trash"),
+        Reply::LocationRemoved { locations: 0, sightings: 0 }
+    );
+    assert_eq!(
+        remove_location(&h, "nobody@example.com", "INBOX"),
+        Reply::LocationRemoved { locations: 0, sightings: 0 }
+    );
+    assert_eq!(h.search("parking").len(), 1);
+}
+
+#[test]
+fn remove_location_only_touches_the_named_account() {
+    let mut h = Harness::new();
+    let hash = sha256(NATIVE_TEXT_PDF);
+    h.record(sighting(&hash, "pcn.pdf"));
+    h.record(RecordSighting {
+        account: Account { key: "al@work.example/imap".into(), id_hint: None },
+        ..sighting(&hash, "pcn.pdf")
+    });
+    h.upload(NATIVE_TEXT_PDF);
+
+    remove_location(&h, "parking-fine@council.example", "INBOX");
+
+    let results = h.search("parking");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].sighting.account.key, "al@work.example/imap");
 }
