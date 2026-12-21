@@ -1,0 +1,8 @@
+{
+  "name": "dochound-addon",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test \"addon/test/**/*.test.js\""
+  }
+}
