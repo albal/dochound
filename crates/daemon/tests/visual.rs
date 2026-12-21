@@ -481,7 +481,7 @@ fn visual_search_uses_only_embeddings_from_the_current_model() {
     h.index_image("cat", "Al <al@example.com>");
     h.settle();
     h.immich(ImmichUpdate { model: Some("ViT-B-32__openai".into()), ..Default::default() });
-    // Ticket #12 rebuilds them; until then the old model's embeddings don't count.
+    // Until they are rebuilt (see tests/rebuild.rs), the old model's embeddings don't count.
     assert!(h.visual_search("cat").is_empty());
     let visual = h.visual();
     assert_eq!((visual.model.as_str(), visual.embedded, visual.images), ("ViT-B-32__openai", 0, 1));
