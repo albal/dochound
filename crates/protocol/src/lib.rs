@@ -35,9 +35,56 @@ pub struct Envelope<T> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    CheckBlob(CheckBlob),
     RecordSighting(RecordSighting),
     UploadBlob(UploadBlob),
+    RemoveLocation(RemoveLocation),
     TextSearch(TextSearch),
+    ListSightings(ListSightings),
+    /// Settings: replies with the current [`Settings`].
+    GetSettings,
+    /// Settings: changes the fields given and replies with the result.
+    UpdateSettings(SettingsUpdate),
+}
+
+/// The daemon's settings, stored in the Index.
+///
+/// Later tickets add their own fields here (concurrency, size limit, file
+/// types, Immich endpoint); give each a serde default so stored settings
+/// from older versions still load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Tesseract language codes used for OCR, such as `eng` and `deu`.
+    pub ocr_languages: Vec<String>,
+    /// A PDF with fewer non-whitespace characters per page than this in its
+    /// own text is OCR'd.
+    pub text_density_threshold: u32,
+    /// The longest one Job may run, OCR included, in seconds.
+    pub job_timeout_secs: u64,
+    /// PDFs with more pages than this are not OCR'd; their Job fails.
+    pub ocr_page_cap: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            ocr_languages: vec!["eng".into()],
+            text_density_threshold: 50,
+            job_timeout_secs: 600,
+            ocr_page_cap: 200,
+        }
+    }
+}
+
+/// The settings to change; fields left out keep their value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsUpdate {
+    pub ocr_languages: Option<Vec<String>>,
+    pub text_density_threshold: Option<u32>,
+    pub job_timeout_secs: Option<u64>,
+    pub ocr_page_cap: Option<u32>,
 }
 
 /// An Account as the add-on identifies it.
@@ -49,6 +96,15 @@ pub struct Account {
     /// so it is only a hint for finding the account again.
     #[serde(default)]
     pub id_hint: Option<String>,
+}
+
+/// Check Blob: does the daemon already have this Blob's bytes? The add-on
+/// asks before sending any bytes (ADR-0001) and uploads only when the reply
+/// says `known: false`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckBlob {
+    /// SHA-256 of the Attachment bytes, lowercase hex.
+    pub hash: String,
 }
 
 /// Record Sighting: one Attachment seen in one message of one Account.
@@ -73,6 +129,21 @@ pub struct RecordSighting {
     #[serde(default)]
     pub date: i64,
     /// Folder path of the Location.
+    pub folder: String,
+}
+
+/// Remove Location: the message is no longer in this folder. Every Sighting
+/// of the message (one per part) loses the Location, and a Sighting with no
+/// Locations left is deleted. A Location nobody has is not an error.
+///
+/// The rest of the clean-up cascade (deleting a Blob with no Sightings left,
+/// with its text) comes with ticket #9; until then such a Blob is simply
+/// never a search result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoveLocation {
+    pub account: Account,
+    pub message_id: String,
+    /// Folder path of the Location, as recorded by Record Sighting.
     pub folder: String,
 }
 
@@ -103,23 +174,91 @@ pub struct UploadChunk {
 }
 
 /// Text Search over extracted text and filenames.
+///
+/// `query` is FTS5 syntax: terms are ANDed, `AND`/`OR`/`NOT` (uppercase)
+/// combine them and `"..."` is a phrase. A query that is not valid FTS5 is
+/// searched as one phrase. Results come one per Blob, a page at a time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextSearch {
     pub query: String,
     #[serde(default)]
+    pub filters: SearchFilters,
+    /// Where the page starts: 0, or the previous reply's `next_offset`.
+    #[serde(default)]
     pub offset: u32,
+    /// Most results in the page. The daemon may return fewer to keep the
+    /// reply small, and says where to carry on in `next_offset`.
     #[serde(default = "default_limit")]
     pub limit: u32,
+}
+
+impl Default for TextSearch {
+    fn default() -> Self {
+        TextSearch {
+            query: String::new(),
+            filters: SearchFilters::default(),
+            offset: 0,
+            limit: default_limit(),
+        }
+    }
 }
 
 fn default_limit() -> u32 {
     20
 }
 
+/// Filters on Sightings. A Blob is a result only if at least one of its
+/// Sightings passes every filter that is set. Unset filters pass everything.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilters {
+    /// Case-insensitive text the sender (`author`) must contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    /// Earliest message date, inclusive, in ms since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_from: Option<i64>,
+    /// Latest message date, exclusive, in ms since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_to: Option<i64>,
+    /// Filename extensions without the dot, e.g. `["pdf"]` or
+    /// `["png", "jpg", "jpeg"]`. Case-insensitive; empty means any type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_types: Vec<String>,
+    /// Account key, e.g. `al@example.com/imap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Folder path one of the Sighting's Locations must be, e.g. `/INBOX`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+/// List Sightings: the Sightings of one Blob that pass the filters, newest
+/// first, a page at a time. The first is the one a search result shows, so
+/// "also in N other messages" lists from `offset: 1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListSightings {
+    pub hash: String,
+    #[serde(default)]
+    pub filters: SearchFilters,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+}
+
 /// A reply to a request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
+    /// The answer to Check Blob. `known` is true when the daemon has the
+    /// Blob's bytes and its Job is queued, extracting or indexed, so the
+    /// add-on need not send them. A Blob whose Job failed is not known: the
+    /// add-on sends its bytes again, which retries the Job.
+    BlobChecked {
+        known: bool,
+        /// The Blob's Job state, or `None` when the daemon has never had its bytes.
+        job: Option<JobState>,
+    },
     SightingRecorded {
         /// False when the Sighting already existed (it may have gained a Location).
         created: bool,
@@ -131,10 +270,27 @@ pub enum Reply {
         #[serde(default)]
         error: Option<String>,
     },
+    LocationRemoved {
+        /// How many Locations were removed (one per Sighting of the message).
+        locations: u32,
+        /// How many Sightings were deleted because no Locations were left.
+        sightings: u32,
+    },
     SearchResults {
         results: Vec<SearchResult>,
         has_more: bool,
+        /// The `offset` of the next page, when `has_more`.
+        #[serde(default)]
+        next_offset: Option<u32>,
     },
+    /// The answer to List Sightings.
+    Sightings {
+        sightings: Vec<SightingSummary>,
+        has_more: bool,
+        #[serde(default)]
+        next_offset: Option<u32>,
+    },
+    Settings(Settings),
     Error {
         code: ErrorCode,
         message: String,
@@ -178,13 +334,21 @@ pub struct SearchResult {
     /// [`MATCH_START`] and [`MATCH_END`] so the page can escape the text
     /// before turning them into markup.
     pub snippet: String,
-    /// How the text was extracted, e.g. `pdftotext`.
+    /// How the text was extracted: `pdftotext`, `ocrmypdf` or `tesseract`.
     pub method: Option<String>,
-    /// The newest Sighting of the Blob.
+    /// OCR languages used, such as `eng+deu`; `None` when no OCR ran.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// The newest Sighting of the Blob that passes the filters.
     pub sighting: SightingSummary,
-    /// How many other Sightings the Blob has.
+    /// How many other Sightings of the Blob pass the filters.
     pub other_sightings: u32,
 }
+
+/// The most bytes of JSON results the daemon puts in one reply. Native
+/// Messaging closes the connection on a host-to-add-on message over 1 MiB,
+/// so pages stay far below that.
+pub const MAX_REPLY_RESULTS_BYTES: usize = 256 * 1024;
 
 pub const MATCH_START: char = '\u{2}';
 pub const MATCH_END: char = '\u{3}';
@@ -193,7 +357,12 @@ pub const MATCH_END: char = '\u{3}';
 pub struct SightingSummary {
     pub account: Account,
     pub message_id: String,
+    /// True when `message_id` is a Synthetic Message-ID: Open Message must
+    /// then find the message by a header search.
     pub synthetic: bool,
+    /// The Attachment's filename in this message.
+    #[serde(default)]
+    pub filename: String,
     pub subject: String,
     pub author: String,
     pub date: i64,
