@@ -75,6 +75,40 @@ export async function uploadBlob(daemon, hash, mime, bytes, { forceOcr, embedOnl
   }
 }
 
+const SMIME_TYPES = new Set(["application/pkcs7-mime", "application/x-pkcs7-mime"]);
+
+/**
+ * The Attachments of a message from the MessagePart tree that
+ * `messages.getFull(id, {decrypt: false})` returned, as
+ * `messages.listAttachments` would list them: each part Thunderbird marked
+ * as an attachment (it has a `name`), without looking inside one, such as
+ * an attached message. Each call to getFull or listAttachments reads and
+ * parses the whole message, with the same parser marking attachments the
+ * same way, so this saves a second parse of every message.
+ *
+ * Null, so the caller asks listAttachments, unless Thunderbird says the
+ * message has nothing encrypted (`decryptionStatus` "none") and no part is
+ * S/MIME: an opaque-signed message keeps its Attachments inside an
+ * `smime.p7m` part that only listAttachments unwraps.
+ * @returns {{partName: string, name: string, contentType: string, size: number}[]|null}
+ */
+export function plainAttachments(full) {
+  if (full?.decryptionStatus !== "none") return null;
+  const found = [];
+  let smime = false;
+  const walk = (part) => {
+    const type = (part.contentType ?? "").split(";")[0].trim().toLowerCase();
+    if (SMIME_TYPES.has(type)) smime = true;
+    if ("name" in part) {
+      found.push({ partName: part.partName, name: part.name, contentType: part.contentType, size: part.size });
+      return;
+    }
+    for (const child of part.parts ?? []) walk(child);
+  };
+  walk(full);
+  return smime ? null : found;
+}
+
 /** True when the native host has gone, so carrying on is pointless. */
 export function isUnavailable(e) {
   return e instanceof DaemonError && e.code === "unavailable";
@@ -133,7 +167,8 @@ export function createIndexer({ messages, accounts, daemon }) {
     // so look first without decrypting. Unless the Account opted in, the
     // whole message is one Skipped Sighting for its encrypted part: even the
     // Attachments' names are encrypted.
-    const encrypted = encryptedPart(await messages.getFull(header.id, { decrypt: false }));
+    const full = await messages.getFull(header.id, { decrypt: false });
+    const encrypted = encryptedPart(full);
     if (encrypted) {
       const part = { partName: encrypted.partName, name: encrypted.name || "encrypted message", contentType: encrypted.contentType };
       const reason = skipReason({ attachment: part, encrypted: true, account: account.key }, settings);
@@ -144,7 +179,11 @@ export function createIndexer({ messages, accounts, daemon }) {
       }
     }
 
-    const attachments = (await messages.listAttachments(header.id)).filter((a) => fileTypeOf(a));
+    // The tree getFull already parsed lists the Attachments of a plain
+    // message, so most messages are read once, not twice; others are listed
+    // by Thunderbird, which unwraps or decrypts them.
+    const listed = plainAttachments(full) ?? (await messages.listAttachments(header.id));
+    const attachments = listed.filter((a) => fileTypeOf(a));
     for (const attachment of attachments) {
       try {
         const reason = skipReason({ attachment, encrypted: !!encrypted, account: account.key }, settings);

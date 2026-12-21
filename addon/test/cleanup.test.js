@@ -172,8 +172,8 @@ test("indexing a folder reports the running totals after every message, the last
 test("a message that could not be indexed is still in the folder, so it is reconciled as present", async () => {
   const { store, folders } = inboxOf([["a@x", [pdf("1.2", "a.pdf", "a")]], ["b@x", [pdf("1.2", "b.pdf", "b")]]]);
   const { indexer, messages, port } = setup({ store, folders });
-  messages.listAttachments = async () => {
-    throw new Error("message body not downloaded");
+  messages.getFull = async () => {
+    throw new Error("Error reading message");
   };
 
   const summary = await indexer.indexFolder(INBOX);
