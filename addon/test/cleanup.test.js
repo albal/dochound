@@ -148,6 +148,27 @@ test("indexing a folder then reconciles it with every Message-ID in it", async (
   assert.deepEqual(summary.removed, { locations: 0, sightings: 0, blobs: 0 });
 });
 
+test("indexing a folder reports the running totals after every message, the last one included", async () => {
+  const { store, folders } = inboxOf([
+    ["a@x", [pdf("1.2", "a.pdf", "a")]],
+    ["b@x", []],
+    ["c@x", [pdf("1.2", "c.pdf", "c"), pdf("1.3", "d.pdf", "d")]],
+  ]);
+  const { indexer } = setup({ store, folders, pageSize: 2 });
+  const seen = [];
+
+  const summary = await indexer.indexFolder(INBOX, {
+    onProgress: (t) => seen.push({ messages: t.messages, sightings: t.sightings, uploaded: t.uploaded, failed: t.failed.length }),
+  });
+
+  assert.deepEqual(seen, [
+    { messages: 1, sightings: 1, uploaded: 1, failed: 0 },
+    { messages: 2, sightings: 1, uploaded: 1, failed: 0 },
+    { messages: 3, sightings: 3, uploaded: 3, failed: 0 },
+  ]);
+  assert.equal(summary.messages, 3);
+});
+
 test("a message that could not be indexed is still in the folder, so it is reconciled as present", async () => {
   const { store, folders } = inboxOf([["a@x", [pdf("1.2", "a.pdf", "a")]], ["b@x", [pdf("1.2", "b.pdf", "b")]]]);
   const { indexer, messages, port } = setup({ store, folders });

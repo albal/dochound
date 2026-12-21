@@ -4,6 +4,7 @@
 import { accountKey } from "../core/indexer.js";
 import { describeSkipped, ocrLanguagesText, ocrLanguagesUpdate } from "../core/jobs.js";
 import { newMailUpdate } from "../core/new-mail.js";
+import { progressLabel } from "../core/progress.js";
 import { buildFilters, folderPaths, othersLabel } from "../core/search-request.js";
 import { immichUpdate, searchMessage, visualStatusText } from "../core/visual.js";
 import { encryptedMailUpdate, EXTRACTABLE_TYPES, skipSettingsUpdate } from "../core/skips.js";
@@ -16,6 +17,7 @@ const MATCH_END = "\u0003";
 const form = document.getElementById("search-form");
 const queryInput = document.getElementById("query");
 const status = document.getElementById("status");
+const indexingProgress = document.getElementById("indexing-progress");
 const list = document.getElementById("results");
 const cardTemplate = document.getElementById("result-card");
 const jobCounts = document.getElementById("job-counts");
@@ -341,12 +343,26 @@ skipForm.addEventListener("submit", (event) => {
   saveSkipSettings(update);
 });
 
-// The background page sends Status while Jobs are running.
+/** How far the indexing run has got, or how the last one ended. */
+function renderIndexing(state) {
+  const line = progressLabel(state);
+  indexingProgress.hidden = !line;
+  indexingProgress.textContent = line;
+  indexingProgress.classList.toggle("stopped", Boolean(!state.current && state.last?.error));
+}
+
+// The background page sends Status while Jobs are running, and indexing
+// progress while a run walks a folder.
 browser.runtime.onMessage.addListener((message) => {
   if (message?.type === "status") renderStatus(message.status);
+  if (message?.type === "indexing") renderIndexing(message.state);
 });
 
 refreshStatus();
+browser.runtime
+  .sendMessage({ type: "indexing_progress" })
+  .then(renderIndexing)
+  .catch((e) => console.warn("DocHound: cannot read indexing progress:", e.message));
 
 function currentFilters() {
   const value = (id) => document.getElementById(id).value;

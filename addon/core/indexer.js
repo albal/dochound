@@ -180,8 +180,10 @@ export function createIndexer({ messages, accounts, daemon }) {
    * Message-ID and the rest carry on; losing the native host stops the run.
    * Pass the daemon's `settings` when the caller has already read them;
    * otherwise they are read once, when there is a message to index.
+   * `onProgress`, if given, is called with the running totals after each
+   * message, indexed or failed.
    */
-  async function indexList(list, { settings = null, messageIds } = {}) {
+  async function indexList(list, { settings = null, messageIds, onProgress } = {}) {
     const total = { messages: 0, sightings: 0, skipped: 0, uploaded: 0, indexed: 0, failed: [] };
     for await (const header of allMessages(messages, list)) {
       total.messages++;
@@ -200,6 +202,7 @@ export function createIndexer({ messages, accounts, daemon }) {
         if (isUnavailable(e)) throw e;
         total.failed.push({ filename: header.headerMessageId, error: e.message });
       }
+      onProgress?.(total);
     }
     return total;
   }
@@ -285,10 +288,11 @@ export function createIndexer({ messages, accounts, daemon }) {
      *   (an IMAP folder not synced yet), so the daemon removed nothing;
      *   `stillSkipped` counts the folder's Skipped Sightings left afterwards,
      *   as far as the reply lists them.
+     * `onProgress` is as for `indexList`.
      */
-    async indexFolder(folder) {
+    async indexFolder(folder, { onProgress } = {}) {
       const messageIds = [];
-      const total = await indexList(await messages.list(folder.id), { messageIds });
+      const total = await indexList(await messages.list(folder.id), { messageIds, onProgress });
       const reply = await reconcileFolder(folder, messageIds);
       total.removed = { locations: reply.locations, sightings: reply.sightings, blobs: reply.blobs };
       total.listedEmpty = Boolean(reply.listed_empty);
