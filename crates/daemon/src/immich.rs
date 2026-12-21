@@ -24,12 +24,17 @@ use crate::visual::{Embedder, Target};
 pub struct ImmichMl {
     /// For `/ping`: answers at once if Immich is up.
     quick: Agent,
+    /// For the check's `/predict`: Status waits on it, so it is short. A
+    /// model still loading fails the check; the next one passes.
+    probe: Agent,
     /// For `/predict`: the first call for a model may download and load it.
     slow: Agent,
 }
 
 /// How long a `/ping` may take.
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the check's embedding may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one embedding may take, a model download included.
 const PREDICT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Biggest reply read: a few thousand floats as text.
@@ -43,15 +48,14 @@ impl Default for ImmichMl {
 
 impl ImmichMl {
     pub fn new() -> Self {
-        ImmichMl { quick: agent(PING_TIMEOUT), slow: agent(PREDICT_TIMEOUT) }
+        ImmichMl { quick: agent(PING_TIMEOUT), probe: agent(PROBE_TIMEOUT), slow: agent(PREDICT_TIMEOUT) }
     }
 
-    fn predict(&self, target: &Target, task: &str, input: Part<'_>) -> Result<Vec<f32>, String> {
+    fn predict(&self, agent: &Agent, target: &Target, task: &str, input: Part<'_>) -> Result<Vec<f32>, String> {
         let entries = json!({ "clip": { task: { "modelName": target.model } } }).to_string();
         let parts = [Part::Text("entries", entries.as_bytes()), input];
         let (content_type, body) = multipart(&parts);
-        let reply = self
-            .slow
+        let reply = agent
             .post(url(target.addr, "/predict"))
             .header("Content-Type", content_type)
             .send(&body[..]);
@@ -73,15 +77,15 @@ impl Embedder for ImmichMl {
             ));
         }
         // Proves the model loads and the reply is in a format we read.
-        self.embed_text(target, "a photo").map(|_| ())
+        self.predict(&self.probe, target, "textual", Part::Text("text", b"a photo")).map(|_| ())
     }
 
     fn embed_image(&self, target: &Target, image: &[u8]) -> Result<Vec<f32>, String> {
-        self.predict(target, "visual", Part::File("image", image))
+        self.predict(&self.slow, target, "visual", Part::File("image", image))
     }
 
     fn embed_text(&self, target: &Target, text: &str) -> Result<Vec<f32>, String> {
-        self.predict(target, "textual", Part::Text("text", text.as_bytes()))
+        self.predict(&self.slow, target, "textual", Part::Text("text", text.as_bytes()))
     }
 }
 
