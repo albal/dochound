@@ -23,9 +23,15 @@ export function accountKey(account) {
   return `${who.toLowerCase()}/${account.type}`;
 }
 
-// TODO(#3, #6): replace with the file-type settings once OCR handles images.
+// The types the daemon can extract: PDFs, and images it OCRs. Matched by MIME
+// type or, since mailers often send application/octet-stream, by extension.
+// TODO(#6): apply the file-type allow and deny settings on top of this.
+const SUPPORTED_TYPES = new Set(["application/pdf", "image/png", "image/jpeg", "image/webp", "image/tiff"]);
+const SUPPORTED_EXTENSIONS = /\.(pdf|png|jpe?g|webp|tiff?)$/i;
+
 function isSupported(attachment) {
-  return attachment.contentType === "application/pdf" || /\.pdf$/i.test(attachment.name ?? "");
+  const type = (attachment.contentType ?? "").split(";")[0].trim().toLowerCase();
+  return SUPPORTED_TYPES.has(type) || SUPPORTED_EXTENSIONS.test(attachment.name ?? "");
 }
 
 export function createIndexer({ messages, accounts, daemon }) {
