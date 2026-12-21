@@ -98,7 +98,7 @@ test("a small Attachment is uploaded in one base64 chunk marked done", async () 
     uploads.map(({ id, ...m }) => m),
     [{ op: "upload_blob", hash: SHA256_OF_ABC, mime: "application/pdf", offset: 0, data: "YWJj", done: true }],
   );
-  assert.deepEqual(summary, { sightings: 1, indexed: 1, failed: [] });
+  assert.deepEqual(summary, { sightings: 1, uploaded: 1, indexed: 1, failed: [] });
 });
 
 test("a large Attachment is uploaded in chunks of 512 KiB, in order, and arrives intact", async () => {
@@ -128,6 +128,42 @@ test("an empty Attachment is uploaded as a single empty chunk", async () => {
   await indexer.indexMessage(header());
   const uploads = port.sent.filter((m) => m.op === "upload_blob");
   assert.deepEqual(uploads.map((m) => [m.offset, m.data, m.done]), [[0, "", true]]);
+});
+
+test("for a Blob the daemon already knows, only the Sighting is sent and no bytes", async () => {
+  const port = fakeNativePort({ knownBlobs: [SHA256_OF_ABC] });
+  const { indexer } = setup([pdf(new TextEncoder().encode("abc"))], { port });
+
+  const summary = await indexer.indexMessage(header());
+
+  assert.deepEqual(
+    port.sent.map((m) => m.op),
+    ["check_blob", "record_sighting"],
+  );
+  assert.equal(port.sent[0].hash, SHA256_OF_ABC);
+  assert.deepEqual(summary, { sightings: 1, uploaded: 0, indexed: 1, failed: [] });
+});
+
+test("for an unknown Blob, the add-on checks first, records the Sighting, then sends the bytes", async () => {
+  const { indexer, port } = setup([pdf(new TextEncoder().encode("abc"))]);
+
+  await indexer.indexMessage(header());
+
+  assert.deepEqual(
+    port.sent.map((m) => m.op),
+    ["check_blob", "record_sighting", "upload_blob"],
+  );
+});
+
+test("a Blob whose Job failed is sent again", async () => {
+  const port = fakeNativePort({
+    check_blob: () => ({ result: "blob_checked", known: false, job: "failed" }),
+  });
+  const { indexer } = setup([pdf(new TextEncoder().encode("abc"))], { port });
+
+  await indexer.indexMessage(header());
+
+  assert.equal(port.sent.filter((m) => m.op === "upload_blob").length, 1);
 });
 
 test("PDFs and PNG, JPEG, WebP and TIFF images are sent; other Attachments are left alone", async () => {
@@ -182,4 +218,107 @@ test("requests fail cleanly when the native host goes away", async () => {
   port.crash("No such native application dochound");
 
   await assert.rejects(pending, /No such native application/);
+});
+
+// Index folder.
+
+const ALL_MAIL = { id: "account1://[Gmail]/All Mail", accountId: "account1", path: "/[Gmail]/All Mail", name: "All Mail" };
+
+/** A folder of `count` messages, each with one PDF; `bytesOf(i)` gives message i's PDF. */
+function folderSetup(count, bytesOf, { port = fakeNativePort(), pageSize = 100 } = {}) {
+  const store = {};
+  const headers = [];
+  for (let i = 0; i < count; i++) {
+    const id = 1000 + i;
+    store[id] = { attachments: [pdf(bytesOf(i), "1.2", `doc-${i}.pdf`)] };
+    headers.push(header({ id, headerMessageId: `msg-${i}@example.com`, folder: ALL_MAIL }));
+  }
+  const messages = fakeMessagesApi(store, { folders: { [ALL_MAIL.id]: headers }, pageSize });
+  const indexer = createIndexer({
+    messages,
+    accounts: fakeAccountsApi([IMAP_ACCOUNT]),
+    daemon: connectDaemon(port),
+  });
+  return { indexer, port, messages };
+}
+
+const distinct = (i) => new TextEncoder().encode(`pdf number ${i}`);
+
+test("Index folder pages through the whole folder and queues every Attachment", async () => {
+  const { indexer, port, messages } = folderSetup(250, distinct);
+
+  const summary = await indexer.indexFolder(ALL_MAIL);
+
+  const sightings = port.sent.filter((m) => m.op === "record_sighting");
+  assert.equal(sightings.length, 250);
+  assert.deepEqual(
+    new Set(sightings.map((m) => m.message_id)),
+    new Set(Array.from({ length: 250 }, (_, i) => `msg-${i}@example.com`)),
+  );
+  assert.ok(sightings.every((m) => m.folder === "/[Gmail]/All Mail"));
+  assert.equal(messages.openLists.size, 0, "every page was fetched");
+  assert.deepEqual(summary, { messages: 250, sightings: 250, uploaded: 250, indexed: 250, failed: [] });
+});
+
+test("a PDF in several messages of a folder is sent once", async () => {
+  const same = new TextEncoder().encode("the same PDF");
+  const { indexer, port } = folderSetup(3, () => same);
+
+  const summary = await indexer.indexFolder(ALL_MAIL);
+
+  assert.equal(port.sent.filter((m) => m.op === "record_sighting").length, 3);
+  assert.equal(port.sent.filter((m) => m.op === "upload_blob").length, 1);
+  assert.equal(summary.uploaded, 1);
+});
+
+test("re-indexing an already-indexed folder sends no bytes again", async () => {
+  const { indexer, port } = folderSetup(120, distinct);
+  await indexer.indexFolder(ALL_MAIL);
+  const before = port.sent.length;
+
+  const summary = await indexer.indexFolder(ALL_MAIL);
+
+  const again = port.sent.slice(before);
+  assert.equal(again.filter((m) => m.op === "upload_blob").length, 0);
+  assert.equal(again.filter((m) => m.op === "record_sighting").length, 120);
+  assert.equal(summary.uploaded, 0);
+});
+
+test("an empty folder indexes nothing", async () => {
+  const { indexer, port } = folderSetup(0, distinct);
+  const summary = await indexer.indexFolder(ALL_MAIL);
+  assert.equal(port.sent.length, 0);
+  assert.deepEqual(summary, { messages: 0, sightings: 0, uploaded: 0, indexed: 0, failed: [] });
+});
+
+test("a message whose Attachments can't be listed is reported and the folder carries on", async () => {
+  const { indexer, messages } = folderSetup(3, distinct);
+  const listAttachments = messages.listAttachments;
+  messages.listAttachments = async (id) => {
+    if (id === 1001) throw new Error("message body not downloaded");
+    return listAttachments(id);
+  };
+
+  const summary = await indexer.indexFolder(ALL_MAIL);
+
+  assert.equal(summary.messages, 3);
+  assert.equal(summary.sightings, 2);
+  assert.deepEqual(summary.failed, [{ filename: "msg-1@example.com", error: "message body not downloaded" }]);
+});
+
+test("Index folder stops, rather than failing every message, when the native host goes away", async () => {
+  const port = fakeNativePort();
+  const { indexer } = folderSetup(50, distinct, { port });
+  const post = port.postMessage;
+  port.postMessage = (m) => {
+    if (m.op === "check_blob" && port.sent.filter((x) => x.op === "check_blob").length === 3) {
+      port.postMessage = () => {};
+      port.crash("No such native application dochound");
+      return;
+    }
+    post(m);
+  };
+
+  await assert.rejects(indexer.indexFolder(ALL_MAIL), /No such native application/);
+  assert.equal(port.sent.filter((m) => m.op === "record_sighting").length, 3);
 });
