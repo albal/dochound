@@ -24,8 +24,8 @@ _Avoid_: Folder link, path
 A Message-ID that DocHound derives from a message's headers and size when the message has none of its own. It is always marked as synthetic.
 
 **Account**:
-A mail account as DocHound knows it, identified by its email address and account type (such as IMAP or POP) so it stays the same across Thunderbird profile rebuilds and account re-adds.
-_Avoid_: Account key, account UUID
+A mail account as DocHound knows it, identified by its **Account key**: its email address and account type (such as IMAP or POP), so it stays the same across Thunderbird profile rebuilds and account re-adds.
+_Avoid_: Account UUID, account id (Thunderbird's own, which is not stable)
 
 **Encrypted Sighting**:
 A Sighting from an S/MIME or PGP encrypted message. Not indexed unless the user opts in for that Account.
