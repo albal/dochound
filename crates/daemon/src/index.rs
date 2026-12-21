@@ -97,6 +97,18 @@ pub struct QueuedJob {
     pub force_ocr: bool,
 }
 
+/// What a clean-up removed: Sightings left with no Location, and then
+/// Blobs left with no Sighting, with their text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Removed {
+    pub locations: u32,
+    pub sightings: u32,
+    pub blobs: u32,
+    /// Staging files of the queued Jobs dropped with their Blobs, for the
+    /// daemon to delete.
+    pub staging: Vec<String>,
+}
+
 /// A Blob row as the daemon needs it.
 #[derive(Debug, Clone)]
 pub struct BlobRecord {
@@ -143,8 +155,10 @@ impl Index {
         Ok(())
     }
 
-    /// Records a Sighting and its Location. Returns true if the Sighting is new.
-    pub fn record_sighting(&mut self, s: &RecordSighting) -> Result<bool> {
+    /// Records a Sighting and its Location. Returns true if the Sighting is
+    /// new, and what was cleaned up: a Sighting that changed Blob, or became
+    /// a Skipped Sighting, may leave its old Blob with no Sighting.
+    pub fn record_sighting(&mut self, s: &RecordSighting) -> Result<(bool, Removed)> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO accounts (key, id_hint) VALUES (?1, ?2)
@@ -160,6 +174,7 @@ impl Index {
             )
             .optional()?;
         let skip_reason = s.skip_reason.map(skip_reason_str);
+        let mut removed = Removed::default();
         let sighting_id = match &existing {
             Some((id, old_hash)) => {
                 tx.execute(
@@ -169,9 +184,10 @@ impl Index {
                     params![id, s.synthetic, s.hash, s.filename, s.subject, s.author, s.date, skip_reason],
                 )?;
                 // A Sighting that changed Blob, or became a Skipped
-                // Sighting, no longer lends its filename to the old Blob.
+                // Sighting, no longer lends its filename to the old Blob,
+                // which may now have no Sighting at all.
                 if let Some(old) = old_hash.as_ref().filter(|h| s.hash.as_ref() != Some(*h)) {
-                    refresh_filenames(&tx, old)?;
+                    removed = delete_unsighted_blobs(&tx, std::slice::from_ref(old))?;
                 }
                 *id
             }
@@ -204,43 +220,27 @@ impl Index {
             refresh_filenames(&tx, hash)?;
         }
         tx.commit()?;
-        Ok(existing.is_none())
+        Ok((existing.is_none(), removed))
     }
 
-    /// Removes a folder from every Sighting of one message and deletes the
-    /// Sightings left with no Location. Returns how many Locations and
-    /// Sightings went.
+    /// Removes a folder from every Sighting of one message, then cleans up
+    /// (see [`Removed`]).
     pub fn remove_location(
         &mut self,
         account_key: &str,
         message_id: &str,
         folder: &str,
-    ) -> Result<(u32, u32)> {
+    ) -> Result<Removed> {
         let tx = self.conn.transaction()?;
         let locations = tx.execute(
             "DELETE FROM locations WHERE folder = ?3 AND sighting_id IN (
                  SELECT id FROM sightings WHERE account_key = ?1 AND message_id = ?2)",
             params![account_key, message_id, folder],
         )?;
-        let hashes: Vec<String> = tx
-            .prepare(
-                "SELECT DISTINCT hash FROM sightings s
-                 WHERE account_key = ?1 AND message_id = ?2 AND hash IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.sighting_id = s.id)",
-            )?
-            .query_map(params![account_key, message_id], |r| r.get(0))?
-            .collect::<Result<_>>()?;
-        let sightings = tx.execute(
-            "DELETE FROM sightings
-             WHERE account_key = ?1 AND message_id = ?2
-               AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.sighting_id = sightings.id)",
-            params![account_key, message_id],
-        )?;
-        for hash in &hashes {
-            refresh_filenames(&tx, hash)?;
-        }
+        let mut removed = clean_up(&tx, account_key, Some(message_id))?;
+        removed.locations = locations as u32;
         tx.commit()?;
-        Ok((locations as u32, sightings as u32))
+        Ok(removed)
     }
 
     pub fn blob(&self, hash: &str) -> Result<Option<BlobRecord>> {
@@ -405,7 +405,10 @@ impl Index {
              WHERE hash = ?1",
             params![hash, method, language, now_ms],
         )?;
-        let id: i64 = tx.query_row("SELECT id FROM blobs WHERE hash = ?1", [hash], |r| r.get(0))?;
+        let id: Option<i64> =
+            tx.query_row("SELECT id FROM blobs WHERE hash = ?1", [hash], |r| r.get(0)).optional()?;
+        // The Blob was cleaned up while its Job ran: the text has no home.
+        let Some(id) = id else { return Ok(()) };
         tx.execute("DELETE FROM blob_text WHERE rowid = ?1", [id])?;
         tx.execute(
             "INSERT INTO blob_text (rowid, filenames, text) VALUES (?1, '', ?2)",
@@ -700,6 +703,53 @@ fn filter_sql(f: &SearchFilters) -> (String, Vec<Value>) {
         args.extend(f.file_types.iter().map(|t| Value::Text(t.to_ascii_lowercase())));
     }
     (clause, args)
+}
+
+/// Deletes the Sightings of one Account (of one message, if given) that have
+/// no Location left, then the Blobs those Sightings leave with no Sighting.
+fn clean_up(conn: &Connection, account_key: &str, message_id: Option<&str>) -> Result<Removed> {
+    const ORPHANS: &str = "FROM sightings s
+         WHERE s.account_key = ?1 AND (?2 IS NULL OR s.message_id = ?2)
+           AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.sighting_id = s.id)";
+    let hashes: Vec<String> = conn
+        .prepare(&format!("SELECT DISTINCT s.hash {ORPHANS} AND s.hash IS NOT NULL"))?
+        .query_map(params![account_key, message_id], |r| r.get(0))?
+        .collect::<Result<_>>()?;
+    let sightings = conn.execute(
+        &format!("DELETE FROM sightings WHERE id IN (SELECT s.id {ORPHANS})"),
+        params![account_key, message_id],
+    )?;
+    let mut removed = delete_unsighted_blobs(conn, &hashes)?;
+    removed.sightings = sightings as u32;
+    Ok(removed)
+}
+
+/// Of these Blobs, deletes those with no Sighting left, with their text.
+/// The others keep only the filenames of the Sightings they still have.
+fn delete_unsighted_blobs(conn: &Connection, hashes: &[String]) -> Result<Removed> {
+    let mut removed = Removed::default();
+    for hash in hashes {
+        let sighted: bool =
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM sightings WHERE hash = ?1)", [hash], |r| r.get(0))?;
+        if sighted {
+            refresh_filenames(conn, hash)?;
+            continue;
+        }
+        let blob: Option<(i64, String, Option<String>)> = conn
+            .query_row("SELECT id, job_state, staging FROM blobs WHERE hash = ?1", [hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((id, state, staging)) = blob else { continue };
+        conn.execute("DELETE FROM blob_text WHERE rowid = ?1", [id])?;
+        conn.execute("DELETE FROM blobs WHERE id = ?1", [id])?;
+        removed.blobs += 1;
+        // An extracting Job owns its staging file and deletes it when it ends.
+        if state == "queued" {
+            removed.staging.extend(staging);
+        }
+    }
+    Ok(removed)
 }
 
 /// Keeps the Blob's searchable filenames in step with its Sightings.

@@ -223,12 +223,13 @@ pub struct RecordSighting {
 }
 
 /// Remove Location: the message is no longer in this folder. Every Sighting
-/// of the message (one per part) loses the Location, and a Sighting with no
-/// Locations left is deleted. A Location nobody has is not an error.
+/// of the message (one per part) loses the Location. A Location nobody has
+/// is not an error.
 ///
-/// The rest of the clean-up cascade (deleting a Blob with no Sightings left,
-/// with its text) comes with ticket #9; until then such a Blob is simply
-/// never a search result.
+/// Clean-up cascades: a Sighting with no Locations left is deleted, and a
+/// Blob with no Sightings left is deleted with its text. A queued Job of
+/// such a Blob is dropped with its staging file; one already extracting
+/// finishes, and its outcome is discarded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoveLocation {
     pub account: Account,
@@ -385,6 +386,10 @@ pub enum Reply {
         locations: u32,
         /// How many Sightings were deleted because no Locations were left.
         sightings: u32,
+        /// How many Blobs were deleted, with their text, because no
+        /// Sightings were left.
+        #[serde(default)]
+        blobs: u32,
     },
     SearchResults {
         results: Vec<SearchResult>,

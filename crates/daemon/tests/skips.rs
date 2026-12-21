@@ -245,7 +245,7 @@ fn removing_the_last_location_of_a_skipped_sighting_removes_it_from_the_counts()
         folder: "/INBOX".into(),
     }));
 
-    assert_eq!(reply, Reply::LocationRemoved { locations: 1, sightings: 1 });
+    assert_eq!(reply, Reply::LocationRemoved { locations: 1, sightings: 1, blobs: 0 });
     assert_eq!(h.skipped(), counts(0, 0, 0));
 }
 

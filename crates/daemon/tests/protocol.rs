@@ -518,7 +518,7 @@ fn removing_one_location_of_a_gmail_message_keeps_its_other_labels() {
 
     assert_eq!(
         remove_location(&h, "parking-fine@council.example", "INBOX"),
-        Reply::LocationRemoved { locations: 1, sightings: 0 }
+        Reply::LocationRemoved { locations: 1, sightings: 0, blobs: 0 }
     );
 
     let results = h.search("parking");
@@ -537,7 +537,7 @@ fn removing_the_last_location_removes_the_sighting_from_search() {
 
     assert_eq!(
         remove_location(&h, "parking-fine@council.example", "INBOX"),
-        Reply::LocationRemoved { locations: 2, sightings: 2 },
+        Reply::LocationRemoved { locations: 2, sightings: 2, blobs: 0 },
         "every part of the message loses the Location"
     );
 
@@ -559,6 +559,11 @@ fn a_sighting_whose_last_location_was_removed_can_be_recorded_again() {
     remove_location(&h, "parking-fine@council.example", "INBOX");
 
     assert_eq!(h.record(sighting(&hash, "pcn.pdf")), Reply::SightingRecorded { created: true });
+    assert!(
+        matches!(h.check(&hash), Reply::BlobChecked { known: false, .. }),
+        "the Blob went with its last Sighting, so the add-on sends the bytes again"
+    );
+    h.upload(NATIVE_TEXT_PDF);
     assert_eq!(h.search("parking").len(), 1);
 }
 
@@ -571,11 +576,11 @@ fn removing_a_location_nobody_has_is_harmless() {
 
     assert_eq!(
         remove_location(&h, "parking-fine@council.example", "Trash"),
-        Reply::LocationRemoved { locations: 0, sightings: 0 }
+        Reply::LocationRemoved { locations: 0, sightings: 0, blobs: 0 }
     );
     assert_eq!(
         remove_location(&h, "nobody@example.com", "INBOX"),
-        Reply::LocationRemoved { locations: 0, sightings: 0 }
+        Reply::LocationRemoved { locations: 0, sightings: 0, blobs: 0 }
     );
     assert_eq!(h.search("parking").len(), 1);
 }

@@ -28,7 +28,7 @@ pub mod index;
 pub mod server;
 
 use extract::{ExtractOptions, Extractor, Pipeline};
-use index::{Index, QueuedJob};
+use index::{Index, QueuedJob, Removed};
 
 /// A handle on the daemon. Cheap to share: worker threads hold the same state.
 pub struct Daemon {
@@ -254,7 +254,8 @@ impl Inner {
             }
             (None, None) => return Err(bad_request("a Sighting needs a hash or a skip_reason")),
         }
-        let created = self.index().record_sighting(s).map_err(internal)?;
+        let (created, removed) = self.index().record_sighting(s).map_err(internal)?;
+        self.delete_staging(&removed);
         Ok(Reply::SightingRecorded { created })
     }
 
@@ -265,11 +266,29 @@ impl Inner {
                 "account key, message_id and folder are required",
             ));
         }
-        let (locations, sightings) = self
+        let removed = self
             .index()
             .remove_location(&r.account.key, &r.message_id, &r.folder)
             .map_err(internal)?;
-        Ok(Reply::LocationRemoved { locations, sightings })
+        Ok(self.removed(removed))
+    }
+
+    /// Deletes the staging files of the queued Jobs a clean-up dropped.
+    fn delete_staging(&self, removed: &Removed) {
+        for name in &removed.staging {
+            drop(StagedFile::new(&self.staging_dir, name));
+        }
+    }
+
+    /// The reply to a clean-up, after deleting the staging files of the
+    /// queued Jobs it dropped.
+    fn removed(&self, removed: Removed) -> Reply {
+        self.delete_staging(&removed);
+        Reply::LocationRemoved {
+            locations: removed.locations,
+            sightings: removed.sightings,
+            blobs: removed.blobs,
+        }
     }
 
     /// Checks the staged bytes against the hash and queues a Job, keeping

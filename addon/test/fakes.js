@@ -228,7 +228,7 @@ function defaultReply(message, uploads, known, settings) {
         skipped: { encrypted: 0, too_large: 0, excluded_file_type: 0 },
       };
     case "remove_location":
-      return { result: "location_removed", locations: 1, sightings: 0 };
+      return { result: "location_removed", locations: 1, sightings: 0, blobs: 0 };
     case "text_search":
       return { result: "search_results", results: [], has_more: false };
     default:
