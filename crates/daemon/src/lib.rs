@@ -25,6 +25,7 @@ use dochound_protocol::{
 use sha2::{Digest, Sha256};
 
 pub mod extract;
+pub mod immich;
 pub mod index;
 pub mod server;
 pub mod visual;
@@ -56,7 +57,7 @@ struct Inner {
 impl Daemon {
     /// Opens (or creates) the Index under `paths.data_dir`.
     pub fn open(paths: &Paths) -> io::Result<Self> {
-        Self::with_extractor(paths, Box::new(Pipeline::default()))
+        Self::with_parts(paths, Box::new(Pipeline::default()), Box::new(immich::ImmichMl::new()))
     }
 
     /// Opens the Index and starts any Jobs left queued, or interrupted, by

@@ -8,7 +8,6 @@
 //! image is the one whose label vector points the same way. The extractor
 //! is a fake that "extracts" the label as text.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -390,4 +389,118 @@ fn visual_search_applies_the_filters() {
         }
         other => panic!("expected visual results, got {other:?}"),
     }
+}
+
+#[test]
+fn text_search_and_visual_search_are_separate_modes() {
+    let mut h = Harness::enabled();
+    h.index_image("cat", "Al <al@example.com>");
+    h.index_text("cat food invoice");
+    h.settle();
+
+    // Only images are Visual Search results, ranked by picture alone.
+    assert_eq!(h.visual_search("cat"), ["cat.png"]);
+    assert_eq!(h.visual_search("receipt"), ["cat.png"]);
+    // Text Search ranks by text and knows nothing of embeddings.
+    let text: Vec<_> = h.text_search("cat").into_iter().map(|r| r.filename).collect();
+    assert_eq!(text.len(), 2);
+    assert!(h.text_search("kitten").is_empty());
+}
+
+#[test]
+fn with_immich_down_indexing_and_text_search_carry_on_and_visual_search_is_unavailable() {
+    let mut h = Harness::enabled();
+    h.immich.set_down(true);
+    h.index_image("cat", "Al <al@example.com>");
+    h.index_text("invoice boiler");
+    h.settle();
+
+    let (jobs, visual) = h.status();
+    assert_eq!((jobs.indexed, jobs.failed), (2, 0));
+    assert_eq!(visual.state, VisualState::Unavailable);
+    assert!(visual.error.unwrap().contains("connection refused"));
+    assert_eq!((visual.embedded, visual.images), (0, 1));
+    assert_eq!(h.text_search("cat").len(), 1);
+    assert_eq!(h.text_search("boiler").len(), 1);
+    assert_error(h.visual_search_with("cat", SearchFilters::default()), ErrorCode::VisualUnavailable);
+
+    // Once Immich is back, Visual Search works for images indexed from then on.
+    h.immich.set_down(false);
+    h.index_image("dog", "Al <al@example.com>");
+    h.settle();
+    assert_eq!(h.visual_search("dog"), ["dog.png"]);
+    assert_eq!(h.visual().state, VisualState::Available);
+}
+
+#[test]
+fn status_asks_immich_whether_it_is_up_once_switched_on() {
+    let h = Harness::new();
+    h.immich.set_down(true);
+    h.immich(ImmichUpdate { enabled: Some(true), ..Default::default() });
+    assert_eq!(h.visual().state, VisualState::Unavailable);
+    assert_eq!(h.immich.calls("check").len(), 1);
+    // A failure is trusted for a while rather than asked again on every Status.
+    assert_eq!(h.visual().state, VisualState::Unavailable);
+    assert_eq!(h.immich.calls("check").len(), 1);
+
+    // Changing the endpoint asks again.
+    h.immich.set_down(false);
+    h.immich(ImmichUpdate { endpoint: Some("http://127.0.0.1:3004".into()), ..Default::default() });
+    assert_eq!(h.visual().state, VisualState::Available);
+    assert_eq!(h.immich.calls("check").len(), 2);
+}
+
+#[test]
+fn with_visual_search_off_immich_is_never_called() {
+    let mut h = Harness::new();
+    h.index_image("cat", "Al <al@example.com>");
+    h.settle();
+
+    assert_error(h.visual_search_with("cat", SearchFilters::default()), ErrorCode::VisualUnavailable);
+    let visual = h.visual();
+    assert_eq!(visual.state, VisualState::Disabled);
+    assert_eq!((visual.embedded, visual.images), (0, 1));
+    assert!(h.immich.0.lock().unwrap().calls.is_empty());
+    assert_eq!(h.text_search("cat").len(), 1);
+}
+
+#[test]
+fn a_failed_text_extraction_still_embeds_the_image() {
+    let mut h = Harness::enabled();
+    h.index_image("fail cat", "Al <al@example.com>");
+    h.settle();
+    assert_eq!(h.status().0.failed, 1);
+    assert_eq!(h.visual().embedded, 1);
+}
+
+#[test]
+fn visual_search_uses_only_embeddings_from_the_current_model() {
+    let mut h = Harness::enabled();
+    h.index_image("cat", "Al <al@example.com>");
+    h.settle();
+    h.immich(ImmichUpdate { model: Some("ViT-B-32__openai".into()), ..Default::default() });
+    // Ticket #12 rebuilds them; until then the old model's embeddings don't count.
+    assert!(h.visual_search("cat").is_empty());
+    let visual = h.visual();
+    assert_eq!((visual.model.as_str(), visual.embedded, visual.images), ("ViT-B-32__openai", 0, 1));
+    assert_eq!(h.immich.calls("text").last().unwrap().1, "ViT-B-32__openai");
+}
+
+#[test]
+fn re_extracting_an_image_keeps_its_embedding_without_asking_immich_again() {
+    let mut h = Harness::enabled();
+    let mut bytes = PNG.to_vec();
+    bytes.extend_from_slice(b"cat");
+    h.index(&bytes, "cat.png", "Al <al@example.com>");
+    h.settle();
+    h.upload(&bytes, true);
+    h.settle();
+    assert_eq!(h.immich.calls("image").len(), 1);
+    assert_eq!(h.visual_search("cat"), ["cat.png"]);
+}
+
+#[test]
+fn an_empty_description_is_a_bad_request() {
+    let h = Harness::enabled();
+    assert_error(h.visual_search_with("  ", SearchFilters::default()), ErrorCode::BadRequest);
 }
