@@ -14,7 +14,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
@@ -81,6 +81,8 @@ impl Daemon {
             None => Settings::default(),
         };
         index.requeue_interrupted().map_err(io::Error::other)?;
+        let in_use = index.staging_in_use().map_err(io::Error::other)?;
+        delete_leftover_staging(&paths.staging_dir, &in_use);
         let inner = Arc::new(Inner {
             index: Mutex::new(index),
             settings: Mutex::new(settings),
@@ -406,7 +408,7 @@ impl Inner {
         ExtractOptions {
             languages: s.ocr_languages.clone(),
             density_threshold: s.text_density_threshold,
-            timeout: std::time::Duration::from_secs(s.job_timeout_secs),
+            timeout: Duration::from_secs(s.job_timeout_secs),
             page_cap: s.ocr_page_cap,
             force_ocr,
         }
@@ -763,6 +765,42 @@ impl Drop for StagedFile {
             let _ = fs::remove_file(&self.0);
         }
     }
+}
+
+/// A staging file nothing refers to is left over only once it is this old:
+/// a younger one may be an upload the shim has just finished and not yet
+/// handed to the daemon.
+const LEFTOVER_STAGING_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// Deletes what an earlier daemon or shim left in the staging directory:
+/// every Job's work folder, since no Job is running yet, and staging files
+/// no queued Job or embed-only work refers to.
+fn delete_leftover_staging(staging_dir: &Path, in_use: &[String]) {
+    let Ok(entries) = fs::read_dir(staging_dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Ok(kind) = entry.file_type() else { continue };
+        let deleted = if kind.is_dir() && name.starts_with(extract::WORK_DIR_PREFIX) {
+            fs::remove_dir_all(&path)
+        } else if kind.is_file() && !in_use.iter().any(|n| *n == name) && is_older_than(&path, LEFTOVER_STAGING_AGE) {
+            fs::remove_file(&path)
+        } else {
+            continue;
+        };
+        if let Err(e) = deleted {
+            eprintln!("dochound-daemon: cannot delete {}: {e}", path.display());
+        }
+    }
+}
+
+fn is_older_than(path: &Path, age: Duration) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|elapsed| elapsed > age)
 }
 
 /// Most results or Sightings in one page, whatever the request asks for.

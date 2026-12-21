@@ -614,6 +614,18 @@ impl Index {
         Ok(())
     }
 
+    /// The staging files that queued or running Jobs and embed-only work
+    /// still need.
+    pub fn staging_in_use(&self) -> Result<Vec<String>> {
+        self.conn
+            .prepare(
+                "SELECT staging FROM blobs WHERE staging IS NOT NULL
+                 UNION SELECT embed_staging FROM image_embeddings WHERE embed_staging IS NOT NULL",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect()
+    }
+
     /// Whether any Job, or any embed-only work, is queued.
     pub fn has_queued_jobs(&self) -> Result<bool> {
         self.conn.query_row(

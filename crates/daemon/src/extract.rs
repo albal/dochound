@@ -129,6 +129,10 @@ fn sniff(file: &Path) -> Result<Option<Kind>, String> {
     })
 }
 
+/// Each Job's work folder, in the staging directory, is named with this
+/// prefix, so a daemon starting up can delete any left over.
+pub const WORK_DIR_PREFIX: &str = "job-";
+
 impl Extractor for Pipeline {
     fn extract(&self, file: &Path, mime: &str, opts: &ExtractOptions) -> Result<Extraction, String> {
         let kind = sniff(file)?.ok_or_else(|| format!("no extractor for this file type ({mime})"))?;
@@ -136,7 +140,7 @@ impl Extractor for Pipeline {
         // directory) and is deleted with this directory.
         let parent = file.parent().unwrap_or(Path::new("."));
         let work = tempfile::Builder::new()
-            .prefix("job-")
+            .prefix(WORK_DIR_PREFIX)
             .tempdir_in(parent)
             .map_err(|e| format!("cannot create a work directory: {e}"))?;
         let job = Job {

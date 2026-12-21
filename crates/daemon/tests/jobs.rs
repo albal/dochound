@@ -489,6 +489,34 @@ fn queued_jobs_survive_a_restart() {
 }
 
 #[test]
+fn a_restart_deletes_staging_files_and_work_folders_nothing_refers_to() {
+    let mut h = Harness::new();
+    h.update(SettingsUpdate { paused: Some(true), ..Default::default() });
+    h.index("doc one");
+    let dir = h.paths.staging_dir.clone();
+    // Left by a daemon or shim that stopped part way.
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let orphan = dir.join("upload-999-1");
+    fs::write(&orphan, "plaintext").unwrap();
+    fs::File::options().write(true).open(&orphan).unwrap().set_modified(hour_ago).unwrap();
+    fs::create_dir(dir.join("job-x1y2z3")).unwrap();
+    fs::write(dir.join("job-x1y2z3").join("page-1.png"), "plaintext").unwrap();
+    // A shim may have just finished this one and not yet handed it over.
+    fs::write(dir.join("upload-1000-1"), "just written").unwrap();
+
+    h.restart();
+
+    let mut left: Vec<String> =
+        fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["upload-1", "upload-1000-1"], "the queued Job's bytes and the fresh upload stay");
+    h.gate.open();
+    h.update(SettingsUpdate { paused: Some(false), ..Default::default() });
+    h.wait_for(counts(0, 0, 1, 0));
+    assert_eq!(h.search("doc").len(), 1);
+}
+
+#[test]
 fn a_job_interrupted_by_a_restart_runs_again() {
     let mut h = Harness::new();
     h.index("doc one");
