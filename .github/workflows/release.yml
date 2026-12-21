@@ -37,7 +37,7 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
 
@@ -71,7 +71,7 @@ jobs:
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS-${{ matrix.arch }}.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dochound-linux-${{ matrix.arch }}
           path: dist/*
