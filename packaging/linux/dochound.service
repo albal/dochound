@@ -1,0 +1,23 @@
+# Optional: keeps the DocHound daemon running for this user. Without it, the
+# native host (dochound-shim) starts the daemon when Thunderbird needs it.
+#
+#   systemctl --user enable --now dochound.service
+#
+# The shim connects to this daemon's socket rather than starting another.
+# Running it this way is also more robust under Snap and Flatpak Thunderbird,
+# where the shim is started by xdg-desktop-portal and a daemon it starts lives
+# in the portal's cgroup.
+[Unit]
+Description=DocHound daemon (searchable text of email attachments)
+Documentation=https://github.com/albal/dochound
+
+[Service]
+Type=simple
+# Without --no-idle-exit the daemon exits once it has nothing to do.
+ExecStart=/usr/lib/dochound/dochound-daemon --no-idle-exit
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

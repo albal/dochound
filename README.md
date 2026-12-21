@@ -11,6 +11,8 @@ DocHound makes the text inside email attachments searchable from inside Thunderb
 | `crates/shim` | `dochound-shim`: the native messaging host; checks the caller, starts the daemon, stages uploads |
 | `addon/` | The Thunderbird add-on (Manifest V3); `addon/core/` is the indexing core, plain ES modules |
 | `testdata/` | Sample attachments used by the daemon tests |
+| `packaging/linux/` | `.deb`/`.rpm` (nFPM), tarball, `dochound-setup`, the systemd user unit |
+| `packaging/test/` | Tests for the packaging scripts, run by `npm test` |
 | `scripts/` | Development helpers |
 
 ## Building and testing
@@ -21,7 +23,7 @@ You need Rust (1.88 or later), Node 22 or later, and the extraction tools the da
 cargo build --workspace
 cargo clippy --workspace --all-targets
 cargo test --workspace     # daemon protocol tests against a fresh temporary Index
-npm test                   # add-on indexing core, with node:test and fakes
+npm test                   # add-on indexing core and the packaging scripts, with node:test
 ```
 
 Run one Rust test file with `cargo test -p dochound-daemon --test protocol` (or `--test ocr`), or one JS file with `node --test addon/test/indexer.test.js`.
@@ -41,7 +43,7 @@ v1 targets Linux. The code also builds and its tests pass on macOS, for developm
 
 2. In Thunderbird (128 or later), open **Tools → Developer Tools → Debug Add-ons**, choose **Load Temporary Add-on** and pick `addon/manifest.json`.
 
-3. Select one or more messages with PDF or image (PNG, JPEG, WebP, TIFF) attachments, right-click and choose **Index with DocHound**, or right-click a folder (such as Gmail `[Gmail]/All Mail` or a label) and choose **Index folder**. Attachments the daemon already has are not sent again. Then click the DocHound toolbar button to open the search tab.
+3. Select one or more messages with PDF or image (PNG, JPEG, WebP, TIFF) attachments, right-click and choose **Index with DocHound**, or right-click a folder (such as Gmail `[Gmail]/All Mail` or a label) and choose **Index folder**. Attachments the daemon already has are not sent again. Then click the DocHound toolbar button to open the search tab. **Open Message** on a result opens the email from whichever of its folders still holds it, finds it by a header search if it has moved, and forgets folders that no longer hold it.
 
 The shim starts `dochound-daemon` (from the same directory) when it isn't already running. The daemon keeps its Index in `$XDG_DATA_HOME/dochound` (default `~/.local/share/dochound`; on macOS `~/Library/Application Support/dochound` unless `XDG_DATA_HOME` is set) and logs to `daemon.log` there. Its socket is `$XDG_RUNTIME_DIR/dochound/daemon.sock`, or `daemon.sock` in the data directory when `XDG_RUNTIME_DIR` isn't set. Set `DOCHOUND_DAEMON` to start a different daemon binary.
 
@@ -58,3 +60,23 @@ Upload Blob checks the bytes against their hash, queues a Job and replies `queue
 `{"op": "status"}` returns the Job counts by state, whether the queue is paused, and the most recently failed Jobs with their errors and the Sighting to fetch each one's bytes from. The toolbar badge shows how many Jobs are still to do (or `!` when some have failed), and the search tab shows the counts, pause and resume, the concurrency, and each failed Job with a **Retry** button. Each result card has **Re-extract with forced OCR**. Both fetch the Attachment again and upload it, with `force_ocr` for a re-extraction; see `docs/adr/0002-retry-and-re-extract-by-re-sending-bytes.md`.
 
 The daemon carries on with its Jobs after Thunderbird closes, since the shim starts it in its own session. It exits once no Job is extracting or waiting to start (a paused queue counts as idle) and no client has been connected for 30 seconds. `dochound-daemon --no-idle-exit` keeps it running, for a systemd user service.
+
+## Installing on Linux
+
+`packaging/linux/build-packages.sh` builds a `.deb`, an `.rpm` and `dochound-<version>-linux-<arch>.tar.gz` in `dist/`. It needs Linux and [nFPM](https://nfpm.goreleaser.com/install/).
+
+- **`.deb` / `.rpm`** install `dochound-shim` and `dochound-daemon` in `/usr/lib/dochound`, `dochound-setup` in `/usr/bin`, the host manifest in `/usr/lib/mozilla/native-messaging-hosts` (the `.rpm` also in `/usr/lib64/mozilla/...`, where Fedora's Thunderbird looks), and the systemd user unit `dochound.service`. Removing the package removes all of these and leaves the Index alone.
+- **Tarball**: `./install.sh` installs into `~/.local/lib/dochound` for the current user and registers the host in `~/.mozilla/native-messaging-hosts` and `~/.config/mozilla/native-messaging-hosts`. `~/.local/lib/dochound/uninstall.sh` removes it again and leaves the Index alone.
+
+How each Thunderbird reaches the host:
+
+| Thunderbird | How | What the user does |
+|---|---|---|
+| `.deb`, `.rpm`, tarball | Reads the manifest itself | Nothing |
+| Snap (Ubuntu's default) | The WebExtensions desktop portal reads the same manifest and starts the host outside the sandbox. The Snap turns this on by default; Ubuntu's `xdg-desktop-portal` provides it. | Allow DocHound when Thunderbird asks, once |
+| Flatpak (`org.mozilla.thunderbird`) | The same portal, but Thunderbird must be told to use it (`widget.use-xdg-desktop-portal.native-messaging`) | `dochound-setup flatpak-enable` once (the tarball installer does it) |
+| Flatpak without the portal (Debian, for example) | `xdg-native-messaging-proxy`, which needs the Flatpak allowed to talk to it | Install the proxy, then `dochound-setup flatpak-enable --proxy` |
+
+`dochound-setup detect` lists the Thunderbirds it finds and whether each is ready. The portal and the proxy start the shim with their own environment, so set `XDG_DATA_HOME` (if you set it at all) in `~/.config/environment.d/`, not only in a shell profile.
+
+The systemd user service is optional: `systemctl --user enable --now dochound.service` keeps the daemon running, and the shim connects to it instead of starting its own. It is worth turning on with Snap or Flatpak Thunderbird, where a daemon started by the shim belongs to the portal's service.

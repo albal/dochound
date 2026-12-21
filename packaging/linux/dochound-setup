@@ -1,0 +1,339 @@
+#!/bin/sh
+# dochound-setup: registers the DocHound native messaging host with
+# Thunderbird, for whichever Thunderbird packagings are installed.
+#
+#   dochound-setup detect [--system]      list Thunderbirds found and what each needs
+#   dochound-setup manifest SHIM          print the host manifest for SHIM
+#   dochound-setup install-user-manifest SHIM
+#                                         register SHIM for the current user
+#   dochound-setup remove-user-manifest SHIM
+#                                         remove registrations that point at SHIM
+#   dochound-setup flatpak-enable [--proxy]
+#                                         let Flatpak Thunderbird use the portal
+#                                         (or, with --proxy, xdg-native-messaging-proxy)
+#   dochound-setup flatpak-disable        undo flatpak-enable
+#
+# How each Thunderbird finds the host:
+#   .deb/.rpm/tarball Thunderbird reads ~/.mozilla/native-messaging-hosts and
+#   /usr/lib/mozilla or /usr/lib64/mozilla (whichever it was built with).
+#   Snap and Flatpak Thunderbird cannot see those folders. They ask the
+#   WebExtensions desktop portal (or xdg-native-messaging-proxy), which runs
+#   outside the sandbox, reads the same folders and starts the host there.
+#   The Snap enables the portal by default; Flatpak needs a preference set.
+#
+# DOCHOUND_SYSROOT, when set, is prefixed to every system path probed. It is
+# for tests.
+set -eu
+
+HOST_NAME=dochound
+ADDON_ID=dochound@albal.github.io
+ROOT=${DOCHOUND_SYSROOT:-}
+FLATPAK_IDS="org.mozilla.thunderbird org.mozilla.thunderbird_esr org.mozilla.Thunderbird"
+PORTAL_PREF=widget.use-xdg-desktop-portal.native-messaging
+PROXY_PREF=widget.use-xdg-desktop-portal.native-messaging-proxy
+PROXY_NAME=org.freedesktop.NativeMessagingProxy
+BEGIN_MARK="// BEGIN DocHound (dochound-setup)"
+END_MARK="// END DocHound"
+
+die() { echo "dochound-setup: $*" >&2; exit 1; }
+
+usage() { sed -n '2,13s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+
+manifest() {
+  shim=$1
+  case $shim in
+    /*) ;;
+    *) die "the shim path must be absolute: $shim" ;;
+  esac
+  case $shim in
+    *[\"\\]*) die "the shim path cannot contain a quote or backslash: $shim" ;;
+  esac
+  cat <<JSON
+{
+  "name": "$HOST_NAME",
+  "description": "DocHound native host",
+  "path": "$shim",
+  "type": "stdio",
+  "allowed_extensions": ["$ADDON_ID"]
+}
+JSON
+}
+
+# Per-user manifest folders: Thunderbird reads ~/.mozilla; newer Gecko, the
+# WebExtensions portal and xdg-native-messaging-proxy also read the XDG one.
+user_manifest_dirs() {
+  echo "$HOME/.mozilla/native-messaging-hosts"
+  echo "${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/native-messaging-hosts"
+}
+
+install_user_manifest() {
+  shim=$1
+  manifest "$shim" >/dev/null
+  user_manifest_dirs | while IFS= read -r dir; do
+    mkdir -p "$dir"
+    manifest "$shim" > "$dir/$HOST_NAME.json.tmp"
+    mv "$dir/$HOST_NAME.json.tmp" "$dir/$HOST_NAME.json"
+    echo "Registered the native host in $dir"
+  done
+}
+
+# Removes only registrations of this shim, so a development registration
+# (scripts/dev-register-host.sh) or another install is left alone.
+remove_user_manifest() {
+  shim=$1
+  user_manifest_dirs | while IFS= read -r dir; do
+    file="$dir/$HOST_NAME.json"
+    if [ -f "$file" ] && grep -qF "\"$shim\"" "$file"; then
+      rm -f "$file"
+      echo "Removed $file"
+    fi
+  done
+}
+
+# System folders Thunderbird reads: one of these, chosen when it was built
+# (Debian, Ubuntu and Mozilla's tarball use lib; Fedora's own build lib64).
+system_manifest_dirs() {
+  echo "$ROOT/usr/lib/mozilla/native-messaging-hosts"
+  echo "$ROOT/usr/lib64/mozilla/native-messaging-hosts"
+}
+
+# Prints the first manifest file found for the host, if any.
+registered_manifest() {
+  { user_manifest_dirs; system_manifest_dirs; } | while IFS= read -r dir; do
+    if [ -f "$dir/$HOST_NAME.json" ]; then
+      echo "$dir/$HOST_NAME.json"
+      break
+    fi
+  done
+}
+
+# yes, no or unknown: does the session's xdg-desktop-portal offer the
+# WebExtensions portal? (A distro patch: Ubuntu and RHEL carry it.)
+portal_status() {
+  dest=org.freedesktop.portal.Desktop
+  object=/org/freedesktop/portal/desktop
+  if command -v gdbus >/dev/null 2>&1; then
+    out=$(gdbus introspect --session --dest "$dest" --object-path "$object" 2>/dev/null) || out=
+  elif command -v busctl >/dev/null 2>&1; then
+    out=$(busctl --user introspect "$dest" "$object" 2>/dev/null) || out=
+  else
+    out=
+  fi
+  case $out in
+    *org.freedesktop.portal.WebExtensions*) echo yes ;;
+    "") echo unknown ;;
+    *) echo no ;;
+  esac
+}
+
+proxy_installed() {
+  [ -f "$ROOT/usr/share/dbus-1/services/$PROXY_NAME.service" ]
+}
+
+# Thunderbird installed from a .deb, .rpm or Mozilla's tarball.
+system_thunderbirds() {
+  for dir in /usr/lib/thunderbird /usr/lib64/thunderbird /opt/thunderbird /usr/local/thunderbird; do
+    [ -x "$ROOT$dir/thunderbird" ] && echo "$dir"
+  done
+  return 0
+}
+
+snap_installed() {
+  [ -d "$ROOT/snap/thunderbird" ]
+}
+
+flatpak_ids() {
+  for id in $FLATPAK_IDS; do
+    if [ -d "$ROOT/var/lib/flatpak/app/$id" ] || [ -d "$HOME/.local/share/flatpak/app/$id" ]; then
+      echo "$id"
+    fi
+  done
+}
+
+# Profile folders of a Flatpak Thunderbird (it keeps them in ~/.var/app).
+flatpak_profiles() {
+  for prefs in "$HOME/.var/app/$1/.thunderbird"/*/prefs.js; do
+    [ -f "$prefs" ] && dirname "$prefs"
+  done
+  return 0
+}
+
+remove_block() {
+  user_js=$1/user.js
+  [ -f "$user_js" ] || return 0
+  grep -qF "$BEGIN_MARK" "$user_js" || return 0
+  awk -v begin="$BEGIN_MARK" -v end="$END_MARK" '
+    index($0, begin) == 1 { skip = 1; next }
+    skip && index($0, end) == 1 { skip = 0; next }
+    !skip { print }
+  ' "$user_js" > "$user_js.dochound-tmp"
+  mv "$user_js.dochound-tmp" "$user_js"
+  [ -s "$user_js" ] || rm -f "$user_js"
+}
+
+# Writes the DocHound block (replacing any earlier one) into a profile's user.js.
+write_block() {
+  profile=$1 pref=$2 why=$3
+  remove_block "$profile"
+  {
+    echo "$BEGIN_MARK: $why"
+    echo "user_pref(\"$pref\", 2);"
+    echo "$END_MARK"
+  } >> "$profile/user.js"
+}
+
+# Which route a Flatpak profile was set up for: portal, proxy or none.
+profile_route() {
+  user_js=$1/user.js
+  if [ -f "$user_js" ] && grep -qF "$BEGIN_MARK" "$user_js"; then
+    if grep -qF "\"$PROXY_PREF\"" "$user_js"; then echo proxy; else echo portal; fi
+  else
+    echo none
+  fi
+}
+
+flatpak_enable() {
+  use_proxy=$1
+  ids=$(flatpak_ids)
+  if [ -z "$ids" ]; then
+    echo "No Flatpak Thunderbird found; nothing to do."
+    return 0
+  fi
+  if [ "$use_proxy" = no ]; then
+    case $(portal_status) in
+      no)
+        if proxy_installed; then
+          echo "This system's xdg-desktop-portal has no WebExtensions portal, but"
+          echo "xdg-native-messaging-proxy is installed. To use it, run"
+          echo "  dochound-setup flatpak-enable --proxy"
+          echo "which also lets Flatpak Thunderbird talk to the proxy (a deliberate"
+          echo "loosening of its sandbox: it can then start any registered native host)."
+        else
+          echo "This system's xdg-desktop-portal has no WebExtensions portal, so Flatpak"
+          echo "Thunderbird cannot start native hosts. Install xdg-native-messaging-proxy"
+          echo "and run: dochound-setup flatpak-enable --proxy"
+        fi
+        return 0
+        ;;
+      unknown)
+        echo "Could not ask the session bus about the WebExtensions portal; enabling it anyway." ;;
+    esac
+  fi
+  for id in $ids; do
+    profiles=$(flatpak_profiles "$id")
+    if [ -z "$profiles" ]; then
+      echo "Flatpak Thunderbird ($id) has no profile yet: start Thunderbird once,"
+      echo "close it, then run: dochound-setup flatpak-enable"
+      continue
+    fi
+    if [ "$use_proxy" = yes ]; then
+      flatpak override --user "--talk-name=$PROXY_NAME" "$id"
+    fi
+    echo "$profiles" | while IFS= read -r profile; do
+      if [ "$use_proxy" = yes ]; then
+        write_block "$profile" "$PROXY_PREF" "reach native hosts through xdg-native-messaging-proxy"
+      else
+        write_block "$profile" "$PORTAL_PREF" "reach native hosts through the WebExtensions portal"
+      fi
+      echo "Enabled native messaging in $profile (restart Thunderbird to apply)"
+    done
+  done
+}
+
+flatpak_disable() {
+  for id in $FLATPAK_IDS; do
+    for profile in "$HOME/.var/app/$id/.thunderbird"/*/; do
+      [ -d "$profile" ] || continue
+      profile=${profile%/}
+      if [ "$(profile_route "$profile")" = proxy ]; then
+        echo "Flatpak Thunderbird ($id) was allowed to talk to $PROXY_NAME. To revoke it:"
+        echo "  flatpak override --user --no-talk-name=$PROXY_NAME $id"
+      fi
+      remove_block "$profile"
+    done
+  done
+}
+
+detect() {
+  system_only=$1
+  found=no
+  manifest_file=$(registered_manifest)
+  if [ -n "$manifest_file" ]; then
+    registered="ready"
+  else
+    registered="not ready: the native host is not registered"
+  fi
+
+  for dir in $(system_thunderbirds); do
+    found=yes
+    echo "Thunderbird (deb, rpm or tarball) in $dir: $registered"
+  done
+
+  portal=
+  if snap_installed; then
+    found=yes
+    portal=$(portal_status)
+    if [ -z "$manifest_file" ]; then
+      echo "Thunderbird Snap: $registered"
+    else
+      case $portal in
+        yes) echo "Thunderbird Snap: ready (through the WebExtensions portal; Thunderbird asks once before starting DocHound)" ;;
+        no) echo "Thunderbird Snap: not ready: this system's xdg-desktop-portal has no WebExtensions portal (Ubuntu's has it)" ;;
+        unknown) echo "Thunderbird Snap: probably ready (it needs the WebExtensions portal, which could not be checked from here)" ;;
+      esac
+    fi
+  fi
+
+  for id in $(flatpak_ids); do
+    found=yes
+    if [ "$system_only" = yes ]; then
+      echo "Thunderbird Flatpak ($id): each user runs 'dochound-setup flatpak-enable' once"
+      continue
+    fi
+    [ -n "$portal" ] || portal=$(portal_status)
+    profiles=$(flatpak_profiles "$id")
+    status="ready"
+    if [ -z "$manifest_file" ]; then
+      status=$registered
+    elif [ -z "$profiles" ]; then
+      status="not ready: start it once, then run 'dochound-setup flatpak-enable'"
+    else
+      # A here-document, not a pipe, so that the loop can set $status.
+      while IFS= read -r profile; do
+        case $(profile_route "$profile") in
+          none) status="not ready: run 'dochound-setup flatpak-enable'" ;;
+          portal) [ "$portal" = no ] && status="not ready: there is no WebExtensions portal; see 'dochound-setup flatpak-enable'" ;;
+          proxy) proxy_installed || status="not ready: xdg-native-messaging-proxy is not installed" ;;
+        esac
+      done <<PROFILES
+$profiles
+PROFILES
+    fi
+    echo "Thunderbird Flatpak ($id): $status"
+  done
+
+  [ "$found" = yes ] || echo "No Thunderbird found. Install one, then run: dochound-setup detect"
+  return 0
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case $cmd in
+  manifest) [ $# -eq 1 ] || usage; manifest "$1" ;;
+  install-user-manifest) [ $# -eq 1 ] || usage; install_user_manifest "$1" ;;
+  remove-user-manifest) [ $# -eq 1 ] || usage; remove_user_manifest "$1" ;;
+  detect)
+    case ${1:-} in
+      --system) detect yes ;;
+      "") detect no ;;
+      *) usage ;;
+    esac ;;
+  flatpak-enable)
+    case ${1:-} in
+      --proxy) flatpak_enable yes ;;
+      "") flatpak_enable no ;;
+      *) usage ;;
+    esac ;;
+  flatpak-disable) flatpak_disable ;;
+  *) usage ;;
+esac

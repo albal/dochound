@@ -88,6 +88,20 @@ test("indexing a message records a Sighting with the Account key, Message-ID and
   );
 });
 
+test("a message without a Message-ID is indexed under a Synthetic Message-ID marked synthetic", async () => {
+  const { indexer, port } = setup([pdf(new TextEncoder().encode("abc"))]);
+  const noId = header({ headerMessageId: "md5:1B2M2Y8AsgTpgAmY7PhCfg==", size: 48213 });
+
+  const summary = await indexer.indexMessage(noId);
+  await indexer.indexMessage({ ...noId, headerMessageId: "md5:somethingElse==" });
+
+  const sightings = port.sent.filter((m) => m.op === "record_sighting");
+  assert.equal(summary.indexed, 1);
+  assert.ok(sightings.every((m) => m.synthetic === true));
+  assert.match(sightings[0].message_id, /^synthetic:[0-9a-f]{64}$/);
+  assert.equal(sightings[1].message_id, sightings[0].message_id, "the same message, the same Synthetic Message-ID");
+});
+
 test("a small Attachment is uploaded in one base64 chunk marked done", async () => {
   const { indexer, port } = setup([pdf(new TextEncoder().encode("abc"))]);
 

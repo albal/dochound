@@ -5,6 +5,7 @@
 import { connectDaemon } from "./core/daemon-client.js";
 import { createIndexer } from "./core/indexer.js";
 import { badgeFor, createJobActions, createStatusPoller } from "./core/jobs.js";
+import { createMessageOpener } from "./core/open-message.js";
 
 const NATIVE_HOST = "dochound";
 const MENU_INDEX = "dochound-index";
@@ -29,11 +30,6 @@ const indexer = createIndexer({
   daemon: daemonApi,
 });
 
-const jobActions = createJobActions({
-  messages: browser.messages,
-  accounts: browser.accounts,
-  daemon: daemonApi,
-});
 
 /** Shows Status on the toolbar badge and passes it to any open search tab. */
 async function showStatus(status) {
@@ -51,6 +47,17 @@ const statusPoller = createStatusPoller({
   onStatus: (status) => showStatus(status).catch((e) => console.warn("DocHound: badge:", e)),
   onError: (e) => console.warn("DocHound: cannot read the daemon's status:", e.message),
 });
+
+const opener = createMessageOpener({
+  accounts: browser.accounts,
+  folders: browser.folders,
+  messages: browser.messages,
+  messageDisplay: browser.messageDisplay,
+  daemon: daemonApi,
+});
+
+// Retry and re-extract find the message the way Open Message does.
+const jobActions = createJobActions({ messages: browser.messages, locate: opener.locate, daemon: daemonApi });
 
 /**
  * Runs one indexing action and reports it on the toolbar button. Runs one
@@ -126,7 +133,18 @@ browser.runtime.onMessage.addListener((message) => {
       return getDaemon().request({
         op: "text_search",
         query: message.query,
+        filters: message.filters ?? {},
         offset: message.offset ?? 0,
+        limit: message.limit ?? 20,
+      });
+    case "open_message":
+      return opener.open(message.sighting);
+    case "list_sightings":
+      return getDaemon().request({
+        op: "list_sightings",
+        hash: message.hash,
+        filters: message.filters ?? {},
+        offset: message.offset ?? 1,
         limit: message.limit ?? 20,
       });
     case "status":

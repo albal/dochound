@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import { badgeFor, createJobActions, createStatusPoller } from "../core/jobs.js";
 import { connectDaemon } from "../core/daemon-client.js";
 import { sha256Hex } from "../core/bytes.js";
-import { fakeAccountsApi, fakeMessagesApi, fakeNativePort } from "./fakes.js";
+import { createMessageOpener } from "../core/open-message.js";
+import { fakeMailProfile, fakeNativePort } from "./fakes.js";
 
 const status = (jobs, { paused = false, recent_errors = [] } = {}) => ({
   result: "status",
@@ -115,32 +116,35 @@ test("a failed status request is reported and polling stops", async () => {
 
 // Retry and re-extract.
 
-const ACCOUNT = { id: "account1", name: "Home", type: "imap", identities: [{ email: "al@example.com" }] };
-const OTHER_ACCOUNT = { id: "account2", name: "Work", type: "imap", identities: [{ email: "al@work.example" }] };
-const INBOX = { id: "account1://INBOX", accountId: "account1", path: "/INBOX", name: "Inbox" };
-const WORK_INBOX = { id: "account2://INBOX", accountId: "account2", path: "/INBOX", name: "Inbox" };
+const HOME = { id: "account1", name: "Home", type: "imap", identities: [{ email: "al@example.com" }] };
+const WORK = { id: "account2", name: "Work", type: "imap", identities: [{ email: "al@work.example" }] };
+const INVOICE = new TextEncoder().encode("the scanned invoice");
 
-const BYTES = new TextEncoder().encode("the scanned invoice");
+const message = (bytes, extra = {}) => ({
+  headerMessageId: "inv@example.com",
+  author: "Supplier <billing@supplier.example>",
+  subject: "Invoice",
+  date: new Date("2025-05-01T09:00:00Z"),
+  size: 1234,
+  attachments: [{ partName: "1.2", name: "invoice.pdf", contentType: "application/pdf", bytes }],
+  ...extra,
+});
 
-async function actionsSetup({ port = fakeNativePort(), bytes = BYTES } = {}) {
-  const pdf = { partName: "1.2", name: "invoice.pdf", contentType: "application/pdf", bytes };
-  const other = { partName: "1.2", name: "other.pdf", contentType: "application/pdf", bytes: new TextEncoder().encode("other") };
-  const messages = fakeMessagesApi(
-    { 7: { attachments: [pdf] }, 8: { attachments: [other] } },
-    {
-      folders: {
-        [INBOX.id]: [{ id: 7, headerMessageId: "inv@example.com", folder: INBOX }],
-        [WORK_INBOX.id]: [{ id: 8, headerMessageId: "inv@example.com", folder: WORK_INBOX }],
-      },
-    },
-  );
-  const actions = createJobActions({
-    messages,
-    accounts: fakeAccountsApi([ACCOUNT, OTHER_ACCOUNT]),
-    daemon: connectDaemon(port),
-  });
+/**
+ * Job actions over a fake profile: the Home Account's Inbox holds the
+ * invoice, and the Work Account holds a different message with the same
+ * Message-ID. The message is found the way Open Message finds it.
+ */
+async function actionsSetup({ port = fakeNativePort(), bytes = INVOICE } = {}) {
+  const profile = fakeMailProfile([
+    { ...HOME, folders: [{ path: "/INBOX", messages: [message(bytes)] }] },
+    { ...WORK, folders: [{ path: "/INBOX", messages: [message(new TextEncoder().encode("other"))] }] },
+  ]);
+  const daemon = connectDaemon(port);
+  const opener = createMessageOpener({ ...profile, daemon });
+  const actions = createJobActions({ messages: profile.messages, locate: opener.locate, daemon });
   const target = {
-    hash: await sha256Hex(BYTES),
+    hash: await sha256Hex(bytes),
     sighting: {
       account: { key: "al@example.com/imap", id_hint: "account1" },
       message_id: "inv@example.com",
@@ -163,7 +167,7 @@ test("re-extracting fetches the Attachment again through its Sighting and upload
   assert.equal(uploads[0].hash, target.hash);
   assert.equal(uploads[0].mime, "application/pdf");
   assert.equal(uploads[0].force_ocr, true);
-  assert.deepEqual(port.uploads.get(target.hash), BYTES);
+  assert.deepEqual(port.uploads.get(target.hash), INVOICE);
   assert.deepEqual(port.sent.map((m) => m.op), ["upload_blob"], "no Sighting is recorded again");
 });
 
@@ -174,12 +178,12 @@ test("retrying a failed Job uploads the bytes again without forced OCR", async (
   assert.equal(upload.force_ocr, false);
 });
 
-test("only the message in the Sighting's Account is used, though another Account has the same Message-ID", async () => {
+test("the message is looked for in the Sighting's Account, and other bytes are never sent", async () => {
   const { actions, port, target } = await actionsSetup();
   const work = { ...target, sighting: { ...target.sighting, account: { key: "al@work.example/imap", id_hint: "account2" } } };
 
   await assert.rejects(actions.resend(work, { forceOcr: true }), /has changed/);
-  assert.equal(port.sent.length, 0, "bytes that don't match the Blob are never sent");
+  assert.equal(port.sent.filter((m) => m.op === "upload_blob").length, 0);
 });
 
 test("a message that can no longer be found is reported", async () => {
@@ -190,11 +194,7 @@ test("a message that can no longer be found is reported", async () => {
 
 test("a large Attachment is re-sent in chunks, with forced OCR on every chunk", async () => {
   const bytes = new Uint8Array(600 * 1024).map((_, i) => i % 251);
-  const { actions, port } = await actionsSetup({ bytes });
-  const target = {
-    hash: await sha256Hex(bytes),
-    sighting: { account: { key: "al@example.com/imap" }, message_id: "inv@example.com", part_name: "1.2", folders: ["/INBOX"] },
-  };
+  const { actions, port, target } = await actionsSetup({ bytes });
   await actions.resend(target, { forceOcr: true });
   const uploads = port.sent.filter((m) => m.op === "upload_blob");
   assert.deepEqual(uploads.map((m) => [m.done, m.force_ocr]), [[false, true], [true, true]]);

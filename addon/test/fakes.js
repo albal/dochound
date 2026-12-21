@@ -27,11 +27,6 @@ export function fakeMessagesApi(store, { folders = {}, pageSize = 100 } = {}) {
       if (!headers) throw new Error(`no folder ${folderId}`);
       return page(headers);
     },
-    /** Supports `headerMessageId` only, searching every folder. */
-    async query({ headerMessageId, ...rest }) {
-      if (Object.keys(rest).length) throw new Error(`fake query supports only headerMessageId`);
-      return page(Object.values(folders).flat().filter((h) => h.headerMessageId === headerMessageId));
-    },
     async continueList(id) {
       const rest = lists.get(id);
       if (!rest) throw new Error(`no message list ${id}`);
@@ -120,9 +115,101 @@ function defaultReply(message, uploads, known) {
     }
     case "status":
       return { result: "status", jobs: { queued: 0, extracting: 0, indexed: known.size, failed: 0 }, paused: false, recent_errors: [] };
+    case "remove_location":
+      return { result: "location_removed", locations: 1, sightings: 0 };
     case "text_search":
       return { result: "search_results", results: [], has_more: false };
     default:
       return { result: "error", code: "bad_request", message: `unknown op ${message.op}` };
   }
+}
+
+/**
+ * A fake mail profile for Open Message: Thunderbird's `accounts.list`,
+ * `folders.query`, `messages.query`/`continueList` and `messageDisplay.open`
+ * over `accounts`, each `{ ...MailAccount, folders: [{ path, messages }] }`
+ * where `messages` are MessageHeaders without `id` or `folder` (they are
+ * filled in). A message may list `attachments` ({ partName, name,
+ * contentType, bytes }) for `messages.getAttachmentFile`. Query results come
+ * `pageSize` at a time. `opened` records the MessageHeader of each message
+ * opened.
+ */
+export function fakeMailProfile(accounts, { pageSize = 2 } = {}) {
+  let nextId = 1;
+  const all = [];
+  const folderList = [];
+  for (const account of accounts) {
+    for (const f of account.folders) {
+      const folder = { id: `${account.id}:/${f.path}`, accountId: account.id, path: f.path, name: f.path };
+      folderList.push(folder);
+      for (const m of f.messages) all.push({ ...m, id: nextId++, folder });
+    }
+  }
+  const lists = new Map();
+  let nextList = 1;
+  function page(remaining) {
+    const messages = remaining.slice(0, pageSize);
+    const rest = remaining.slice(pageSize);
+    if (!rest.length) return { id: null, messages };
+    const id = `query-${nextList++}`;
+    lists.set(id, rest);
+    return { id, messages };
+  }
+  const oneOf = (wanted, value) => wanted === undefined || [wanted].flat().includes(value);
+  const seconds = (d) => Math.floor(new Date(d).getTime() / 1000) * 1000;
+  const address = (s) => (/<([^>]+)>/.exec(s)?.[1] ?? s).trim().toLowerCase();
+  const opened = [];
+  const queries = [];
+
+  return {
+    opened,
+    queries,
+    accounts: {
+      async list() {
+        return accounts.map(({ folders, ...a }) => a);
+      },
+    },
+    folders: {
+      async query({ accountId, path } = {}) {
+        // Thunderbird matches a string path loosely, so callers must check.
+        return folderList.filter((f) => oneOf(accountId, f.accountId) && (path === undefined || f.path.includes(path)));
+      },
+    },
+    messages: {
+      async query(q = {}) {
+        queries.push(q);
+        const hits = all.filter(
+          (m) =>
+            oneOf(q.folderId, m.folder.id) &&
+            oneOf(q.accountId, m.folder.accountId) &&
+            (q.headerMessageId === undefined || m.headerMessageId === q.headerMessageId) &&
+            (q.author === undefined || address(m.author) === address(q.author)) &&
+            (q.fromDate === undefined || seconds(m.date) >= q.fromDate.getTime()) &&
+            (q.toDate === undefined || seconds(m.date) <= q.toDate.getTime()),
+        );
+        return page(hits);
+      },
+      async continueList(id) {
+        const rest = lists.get(id);
+        if (!rest) throw new Error(`no message list ${id}`);
+        lists.delete(id);
+        return page(rest);
+      },
+      async getAttachmentFile(id, partName) {
+        const a = all.find((m) => m.id === id)?.attachments?.find((x) => x.partName === partName);
+        if (!a) throw new Error(`no part ${partName} in message ${id}`);
+        return new File([a.bytes], a.name, { type: a.contentType });
+      },
+    },
+    messageDisplay: {
+      async open(options) {
+        const keys = ["messageId", "headerMessageId", "file"].filter((k) => options[k] !== undefined);
+        if (keys.length !== 1) throw new Error("exactly one of messageId, headerMessageId or file");
+        const message = all.find((m) => m.id === options.messageId);
+        if (!message) throw new Error(`unknown message ${options.messageId}`);
+        opened.push(message);
+        return { id: 1, type: "messageDisplay" };
+      },
+    },
+  };
 }

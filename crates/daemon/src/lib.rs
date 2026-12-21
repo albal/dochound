@@ -18,8 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
-    CheckBlob, ErrorCode, JobState, RecordSighting, Reply, Request, Settings, SettingsUpdate,
-    UploadBlob, RECENT_ERRORS,
+    CheckBlob, ErrorCode, JobState, ListSightings, RecordSighting, RemoveLocation, Reply,
+    Request, SearchFilters, Settings, SettingsUpdate, TextSearch, UploadBlob, RECENT_ERRORS,
 };
 use sha2::{Digest, Sha256};
 
@@ -80,11 +80,9 @@ impl Daemon {
             Request::CheckBlob(c) => inner.check_blob(&c),
             Request::RecordSighting(s) => inner.record_sighting(&s),
             Request::UploadBlob(u) => inner.upload_blob(&u),
-            Request::TextSearch(q) => inner
-                .index()
-                .text_search(&q.query, q.offset, q.limit.clamp(1, 100))
-                .map(|(results, has_more)| Reply::SearchResults { results, has_more })
-                .map_err(internal),
+            Request::RemoveLocation(r) => inner.remove_location(&r),
+            Request::TextSearch(q) => inner.text_search(&q),
+            Request::ListSightings(l) => inner.list_sightings(&l),
             Request::GetSettings => Ok(Reply::Settings(inner.settings().clone())),
             Request::UpdateSettings(u) => inner.update_settings(u),
             Request::Status => inner.status(),
@@ -118,6 +116,33 @@ impl Inner {
 
     fn running(&self) -> MutexGuard<'_, usize> {
         self.running.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn text_search(&self, q: &TextSearch) -> Result<Reply, Reply> {
+        check_filters(&q.filters)?;
+        let page = self
+            .index()
+            .text_search(&q.query, &q.filters, q.offset, q.limit.clamp(1, MAX_PAGE))
+            .map_err(internal)?;
+        Ok(Reply::SearchResults {
+            results: page.items,
+            has_more: page.next_offset.is_some(),
+            next_offset: page.next_offset,
+        })
+    }
+
+    fn list_sightings(&self, l: &ListSightings) -> Result<Reply, Reply> {
+        check_hash_format(&l.hash)?;
+        check_filters(&l.filters)?;
+        let page = self
+            .index()
+            .list_sightings(&l.hash, &l.filters, l.offset, l.limit.clamp(1, MAX_PAGE))
+            .map_err(internal)?;
+        Ok(Reply::Sightings {
+            sightings: page.items,
+            has_more: page.next_offset.is_some(),
+            next_offset: page.next_offset,
+        })
     }
 
     fn check_blob(&self, c: &CheckBlob) -> Result<Reply, Reply> {
@@ -204,6 +229,20 @@ impl Inner {
         }
         let created = self.index().record_sighting(s).map_err(internal)?;
         Ok(Reply::SightingRecorded { created })
+    }
+
+    fn remove_location(&self, r: &RemoveLocation) -> Result<Reply, Reply> {
+        if r.account.key.is_empty() || r.message_id.is_empty() || r.folder.is_empty() {
+            return Err(Reply::error(
+                ErrorCode::BadRequest,
+                "account key, message_id and folder are required",
+            ));
+        }
+        let (locations, sightings) = self
+            .index()
+            .remove_location(&r.account.key, &r.message_id, &r.folder)
+            .map_err(internal)?;
+        Ok(Reply::LocationRemoved { locations, sightings })
     }
 
     /// Checks the staged bytes against the hash and queues a Job, keeping
@@ -343,6 +382,21 @@ impl Drop for StagedFile {
         if !self.0.as_os_str().is_empty() {
             let _ = fs::remove_file(&self.0);
         }
+    }
+}
+
+/// Most results or Sightings in one page, whatever the request asks for.
+const MAX_PAGE: u32 = 100;
+
+fn check_filters(f: &SearchFilters) -> Result<(), Reply> {
+    let plain = |t: &String| !t.is_empty() && t.len() <= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric());
+    if f.file_types.iter().all(plain) {
+        Ok(())
+    } else {
+        Err(Reply::error(
+            ErrorCode::BadRequest,
+            "file_types must be filename extensions without the dot, e.g. \"pdf\"",
+        ))
     }
 }
 

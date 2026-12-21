@@ -8,13 +8,13 @@
 // its text.
 //
 // Depends only on injected interfaces, like the indexing core:
-// - `messages`: `query({headerMessageId})`, `continueList(listId)`,
-//   `getAttachmentFile(id, partName)`
-// - `accounts`: `get(accountId)`
+// - `messages`: `getAttachmentFile(id, partName)`
+// - `locate(sighting)`: the MessageHeader of a Sighting, or null; Open
+//   Message's `locate` from ./open-message.js
 // - `daemon`: `request(body)` from ./daemon-client.js
 
 import { sha256Hex } from "./bytes.js";
-import { accountKey, allMessages, uploadBlob } from "./indexer.js";
+import { uploadBlob } from "./indexer.js";
 
 /** Short form of a count for the badge, which fits about four characters. */
 function short(n) {
@@ -77,27 +77,7 @@ export function createStatusPoller({ daemon, onStatus, onError = () => {}, inter
  * Retry and re-extract actions on a Blob, given as `{hash, sighting}`: a
  * Text Search result or a Status `recent_errors` entry.
  */
-export function createJobActions({ messages, accounts, daemon }) {
-  /** The Thunderbird message of a Sighting, in that Sighting's Account. */
-  async function findMessage(sighting) {
-    // TODO(#8): share the message lookup with Open Message, including the
-    // header search for a Synthetic Message-ID.
-    const list = await messages.query({ headerMessageId: sighting.message_id });
-    const keys = new Map();
-    let fallback = null;
-    for await (const header of allMessages(messages, list)) {
-      const accountId = header.folder.accountId;
-      if (!keys.has(accountId)) {
-        const account = await accounts.get(accountId);
-        keys.set(accountId, account ? accountKey(account) : null);
-      }
-      if (keys.get(accountId) !== sighting.account.key) continue;
-      if ((sighting.folders ?? []).includes(header.folder.path)) return header;
-      fallback ??= header;
-    }
-    return fallback;
-  }
-
+export function createJobActions({ messages, locate, daemon }) {
   return {
     /**
      * Fetches the Blob's Attachment again through its Sighting and uploads
@@ -108,7 +88,7 @@ export function createJobActions({ messages, accounts, daemon }) {
      * @returns {Promise<object>} the daemon's reply, normally `{job: "queued"}`
      */
     async resend({ hash, sighting }, { forceOcr }) {
-      const header = await findMessage(sighting);
+      const header = await locate(sighting);
       if (!header) throw new Error(`cannot find the message ${sighting.message_id}; it may have been deleted`);
       const file = await messages.getAttachmentFile(header.id, sighting.part_name);
       const bytes = new Uint8Array(await file.arrayBuffer());

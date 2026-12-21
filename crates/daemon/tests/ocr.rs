@@ -86,8 +86,7 @@ impl Harness {
     fn search(&self, query: &str) -> Vec<SearchResult> {
         match self.daemon.handle(Request::TextSearch(TextSearch {
             query: query.into(),
-            offset: 0,
-            limit: 20,
+            ..Default::default()
         })) {
             Reply::SearchResults { results, .. } => results,
             other => panic!("expected search results, got {other:?}"),

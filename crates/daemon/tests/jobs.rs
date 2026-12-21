@@ -174,7 +174,7 @@ impl Harness {
     }
 
     fn search(&self, query: &str) -> Vec<SearchResult> {
-        match self.request(Request::TextSearch(TextSearch { query: query.into(), offset: 0, limit: 20 })) {
+        match self.request(Request::TextSearch(TextSearch { query: query.into(), filters: Default::default(), offset: 0, limit: 20 })) {
             Reply::SearchResults { results, .. } => results,
             other => panic!("expected search results, got {other:?}"),
         }

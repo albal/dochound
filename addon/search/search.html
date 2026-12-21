@@ -10,6 +10,24 @@
   <form id="search-form" role="search">
     <input id="query" type="search" placeholder="Search attachment text and filenames" autofocus required>
     <button type="submit">Search</button>
+    <fieldset id="filters">
+      <legend>Filters</legend>
+      <label>Sender <input id="filter-sender" type="text" placeholder="name or address"></label>
+      <label>From <input id="filter-date-from" type="date"></label>
+      <label>To <input id="filter-date-to" type="date"></label>
+      <label>File type
+        <select id="filter-file-type">
+          <option value="">Any</option>
+          <option value="pdf">PDF</option>
+          <option value="images">Images</option>
+        </select>
+      </label>
+      <label>Account
+        <select id="filter-account"><option value="">All accounts</option></select>
+      </label>
+      <label>Folder <input id="filter-folder" type="text" list="folder-paths" placeholder="any folder"></label>
+      <datalist id="folder-paths"></datalist>
+    </fieldset>
   </form>
   <section id="jobs" aria-label="Indexing">
     <p id="job-counts" role="status">Indexing status not loaded yet.</p>
@@ -24,6 +42,7 @@
   </section>
   <p id="status" role="status"></p>
   <ol id="results"></ol>
+  <button type="button" id="more" hidden>More results</button>
   <template id="result-card">
     <li class="card">
       <div class="card-head">
@@ -31,6 +50,11 @@
         <span class="method"></span>
       </div>
       <p class="snippet"></p>
+      <details class="others" hidden>
+        <summary></summary>
+        <ul class="others-list"></ul>
+        <button type="button" class="others-more" hidden>More messages</button>
+      </details>
       <div class="card-foot">
         <span class="message"></span>
         <span class="actions">
@@ -45,6 +69,13 @@
       <span class="filename"></span>
       <span class="error"></span>
       <button type="button" class="retry">Retry</button>
+    </li>
+  </template>
+  <template id="other-sighting">
+    <li>
+      <span class="message"></span>
+      <span class="folders"></span>
+      <button type="button" class="open">Open Message</button>
     </li>
   </template>
 </body>

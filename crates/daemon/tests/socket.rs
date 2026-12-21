@@ -42,12 +42,12 @@ fn socket_is_private_to_the_user_and_answers_framed_requests() {
     let mut stream = UnixStream::connect(&paths.socket).unwrap();
     let request = Envelope {
         id: 42,
-        body: Request::TextSearch(TextSearch { query: "anything".into(), offset: 0, limit: 10 }),
+        body: Request::TextSearch(TextSearch { query: "anything".into(), limit: 10, ..Default::default() }),
     };
     write_json(&mut stream, &request).unwrap();
     assert_eq!(
         reply(&mut stream),
-        Envelope { id: 42, body: Reply::SearchResults { results: vec![], has_more: false } }
+        Envelope { id: 42, body: Reply::SearchResults { results: vec![], has_more: false, next_offset: None } }
     );
 
     write_message(&mut stream, br#"{"id": 7, "op": "no_such_op"}"#).unwrap();
