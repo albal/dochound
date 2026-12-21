@@ -147,7 +147,7 @@ impl Harness {
 
     fn status(&self) -> (JobCounts, bool, Vec<dochound_protocol::JobError>) {
         match self.request(Request::Status) {
-            Reply::Status { jobs, paused, recent_errors } => (jobs, paused, recent_errors),
+            Reply::Status { jobs, paused, recent_errors, .. } => (jobs, paused, recent_errors),
             other => panic!("expected status, got {other:?}"),
         }
     }

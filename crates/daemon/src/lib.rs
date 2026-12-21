@@ -26,9 +26,11 @@ use sha2::{Digest, Sha256};
 pub mod extract;
 pub mod index;
 pub mod server;
+pub mod visual;
 
 use extract::{ExtractOptions, Extractor, Pipeline};
 use index::{Index, QueuedJob};
+use visual::{Embedder, NoEmbedder};
 
 /// A handle on the daemon. Cheap to share: worker threads hold the same state.
 pub struct Daemon {
@@ -40,6 +42,8 @@ struct Inner {
     settings: Mutex<Settings>,
     staging_dir: PathBuf,
     extractor: Box<dyn Extractor>,
+    /// The Immich adapter, the only way to Immich.
+    embedder: Box<dyn Embedder>,
     /// How many Jobs are running. Lock order: `running`, then `settings`,
     /// then `index`.
     running: Mutex<usize>,
@@ -54,6 +58,15 @@ impl Daemon {
     /// Opens the Index and starts any Jobs left queued, or interrupted, by
     /// an earlier daemon.
     pub fn with_extractor(paths: &Paths, extractor: Box<dyn Extractor>) -> io::Result<Self> {
+        Self::with_parts(paths, extractor, Box::new(NoEmbedder))
+    }
+
+    /// Opens the Index with the given extractor and Immich adapter.
+    pub fn with_parts(
+        paths: &Paths,
+        extractor: Box<dyn Extractor>,
+        embedder: Box<dyn Embedder>,
+    ) -> io::Result<Self> {
         create_private_dir(&paths.data_dir)?;
         create_private_dir(&paths.staging_dir)?;
         let mut index =
@@ -68,6 +81,7 @@ impl Daemon {
             settings: Mutex::new(settings),
             staging_dir: paths.staging_dir.clone(),
             extractor,
+            embedder,
             running: Mutex::new(0),
         });
         inner.dispatch();
@@ -86,6 +100,7 @@ impl Daemon {
             Request::GetSettings => Ok(Reply::Settings(inner.settings().clone())),
             Request::UpdateSettings(u) => inner.update_settings(u),
             Request::Status => inner.status(),
+            Request::VisualSearch(_) => Err(Reply::error(ErrorCode::VisualUnavailable, "Visual Search is switched off")),
         };
         result.unwrap_or_else(|e| e)
     }
@@ -161,6 +176,7 @@ impl Inner {
             jobs: index.job_counts().map_err(internal)?,
             paused,
             recent_errors: index.recent_errors(RECENT_ERRORS).map_err(internal)?,
+            visual: Default::default(),
         })
     }
 
@@ -197,6 +213,19 @@ impl Inner {
             }
             if let Some(paused) = u.paused {
                 next.paused = paused;
+            }
+            if let Some(immich) = u.immich {
+                if let Some(endpoint) = immich.endpoint {
+                    visual::parse_endpoint(&endpoint).map_err(bad_request)?;
+                    next.immich.endpoint = endpoint;
+                }
+                if let Some(model) = immich.model {
+                    visual::check_model(&model).map_err(bad_request)?;
+                    next.immich.model = model;
+                }
+                if let Some(enabled) = immich.enabled {
+                    next.immich.enabled = enabled;
+                }
             }
             let json = serde_json::to_string(&next).map_err(internal)?;
             self.index().save_settings_json(&json).map_err(internal)?;
