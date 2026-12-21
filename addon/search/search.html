@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>DocHound search</title>
+  <link rel="stylesheet" href="search.css">
+  <script type="module" src="search.js"></script>
+</head>
+<body>
+  <form id="search-form" role="search">
+    <input id="query" type="search" placeholder="Search attachment text and filenames" autofocus required>
+    <button type="submit">Search</button>
+  </form>
+  <p id="status" role="status"></p>
+  <ol id="results"></ol>
+  <template id="result-card">
+    <li class="card">
+      <div class="card-head">
+        <span class="filename"></span>
+        <span class="method"></span>
+      </div>
+      <p class="snippet"></p>
+      <div class="card-foot">
+        <span class="message"></span>
+        <button type="button" class="open">Open Message</button>
+      </div>
+    </li>
+  </template>
+</body>
+</html>

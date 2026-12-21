@@ -199,3 +199,12 @@ pub struct SightingSummary {
     pub date: i64,
     pub folders: Vec<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn addon_manifest_uses_the_same_addon_id() {
+        let manifest = include_str!("../../../addon/manifest.json");
+        assert!(manifest.contains(&format!("\"id\": \"{}\"", super::ADDON_ID)));
+    }
+}
