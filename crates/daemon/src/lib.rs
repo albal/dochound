@@ -103,7 +103,7 @@ impl Daemon {
             Request::RemoveLocation(r) => inner.remove_location(&r),
             Request::TextSearch(q) => inner.text_search(&q),
             Request::ListSightings(l) => inner.list_sightings(&l),
-            Request::GetSettings => Ok(Reply::Settings(inner.settings().clone())),
+            Request::GetSettings => Ok(Reply::Settings(Box::new(inner.settings().clone()))),
             Request::UpdateSettings(u) => inner.update_settings(u),
             Request::Status => inner.status(),
             Request::VisualSearch(q) => inner.visual_search(&q),
@@ -275,6 +275,7 @@ impl Inner {
             paused,
             recent_errors: index.recent_errors(RECENT_ERRORS).map_err(internal)?,
             visual,
+            skipped: index.skipped_counts().map_err(internal)?,
         })
     }
 
@@ -325,6 +326,27 @@ impl Inner {
                     next.immich.enabled = enabled;
                 }
             }
+            if let Some(size) = u.max_attachment_size {
+                if size == 0 {
+                    return Err(bad_request("max_attachment_size must be at least 1 byte"));
+                }
+                next.max_attachment_size = size;
+            }
+            if let Some(types) = u.file_types_allowed {
+                next.file_types_allowed = file_types(types, "file_types_allowed")?;
+            }
+            if let Some(types) = u.file_types_denied {
+                next.file_types_denied = file_types(types, "file_types_denied")?;
+            }
+            for (key, change) in u.accounts.unwrap_or_default() {
+                if key.trim().is_empty() {
+                    return Err(bad_request("an Account key in accounts is empty"));
+                }
+                let account = next.accounts.entry(key).or_default();
+                if let Some(on) = change.encrypted_mail {
+                    account.encrypted_mail = on;
+                }
+            }
             let json = serde_json::to_string(&next).map_err(internal)?;
             self.index().save_settings_json(&json).map_err(internal)?;
             *settings = next.clone();
@@ -332,7 +354,7 @@ impl Inner {
         };
         // Resuming, or more concurrency, may let queued Jobs start.
         self.dispatch();
-        Ok(Reply::Settings(next))
+        Ok(Reply::Settings(Box::new(next)))
     }
 
     /// How a Job should extract, from the current settings.
@@ -351,8 +373,13 @@ impl Inner {
         if s.account.key.is_empty() || s.message_id.is_empty() || s.folder.is_empty() {
             return Err(bad_request("account key, message_id and folder are required"));
         }
-        if let Some(hash) = &s.hash {
-            check_hash_format(hash)?;
+        match (&s.hash, s.skip_reason) {
+            (Some(hash), None) => check_hash_format(hash)?,
+            (None, Some(_)) => {}
+            (Some(_), Some(_)) => {
+                return Err(bad_request("a Skipped Sighting has no hash: its bytes were never read"))
+            }
+            (None, None) => return Err(bad_request("a Sighting needs a hash or a skip_reason")),
         }
         let created = self.index().record_sighting(s).map_err(internal)?;
         Ok(Reply::SightingRecorded { created })
@@ -534,9 +561,30 @@ impl Drop for StagedFile {
 /// Most results or Sightings in one page, whatever the request asks for.
 const MAX_PAGE: u32 = 100;
 
+/// A filename extension without the dot, such as `pdf`.
+fn is_extension(t: &str) -> bool {
+    !t.is_empty() && t.len() <= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// A file type list from Settings, lowercased, without repeats.
+fn file_types(types: Vec<String>, name: &str) -> Result<Vec<String>, Reply> {
+    let mut out: Vec<String> = Vec::new();
+    for t in types {
+        let t = t.trim().to_ascii_lowercase();
+        if !is_extension(&t) {
+            return Err(bad_request(format!(
+                "{name} must be filename extensions without the dot, e.g. \"pdf\""
+            )));
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
 fn check_filters(f: &SearchFilters) -> Result<(), Reply> {
-    let plain = |t: &String| !t.is_empty() && t.len() <= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric());
-    if f.file_types.iter().all(plain) {
+    if f.file_types.iter().all(|t| is_extension(t)) {
         Ok(())
     } else {
         Err(Reply::error(

@@ -137,6 +137,7 @@ fn sighting(hash: &str, filename: &str) -> RecordSighting {
         synthetic: false,
         part_name: "1.2".into(),
         hash: Some(hash.into()),
+        skip_reason: None,
         filename: filename.into(),
         subject: "Your penalty charge notice".into(),
         author: "Council <noreply@council.example>".into(),

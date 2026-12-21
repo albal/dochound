@@ -57,9 +57,19 @@ Every tool runs under `nice` (and `ionice -c 3` where it exists) in its own proc
 
 Upload Blob checks the bytes against their hash, queues a Job and replies `queued`. A Job moves `queued → extracting → indexed | failed`. The queue is kept in the Index, so queued Jobs survive a restart, and Jobs a stopped daemon left extracting run again. Queued Jobs start oldest first, at most `concurrency` at once (default 2; ocrmypdf itself runs with `--jobs 1`), and none start while `paused` is true; both are daemon settings. A Job's staging file is deleted as soon as the Job ends, indexed or failed.
 
-`{"op": "status"}` returns the Job counts by state, whether the queue is paused, and the most recently failed Jobs with their errors and the Sighting to fetch each one's bytes from. The toolbar badge shows how many Jobs are still to do (or `!` when some have failed), and the search tab shows the counts, pause and resume, the concurrency, and each failed Job with a **Retry** button. Each result card has **Re-extract with forced OCR**. Both fetch the Attachment again and upload it, with `force_ocr` for a re-extraction; see `docs/adr/0002-retry-and-re-extract-by-re-sending-bytes.md`.
+`{"op": "status"}` returns the Job counts by state, whether the queue is paused, the Skipped Sighting counts by reason, and the most recently failed Jobs with their errors and the Sighting to fetch each one's bytes from. The toolbar badge shows how many Jobs are still to do (or `!` when some have failed), and the search tab shows the counts, pause and resume, the concurrency, and each failed Job with a **Retry** button. Each result card has **Re-extract with forced OCR**. Both fetch the Attachment again and upload it, with `force_ocr` for a re-extraction; see `docs/adr/0002-retry-and-re-extract-by-re-sending-bytes.md`.
 
 The daemon carries on with its Jobs after Thunderbird closes, since the shim starts it in its own session. It exits once no Job is extracting or waiting to start (a paused queue counts as idle) and no client has been connected for 30 seconds. `dochound-daemon --no-idle-exit` keeps it running, for a systemd user service.
+
+## Skipped Sightings
+
+Some Attachments are deliberately not indexed. The add-on decides before reading any bytes, and records each one as a Skipped Sighting (a Record Sighting with `skip_reason` and no `hash`) so Status can count it; its bytes are never sent and no Job is created. The reasons, checked in this order:
+
+- `encrypted`: the message is S/MIME or PGP/MIME encrypted and its Account has not opted in (`accounts: {"<account key>": {"encrypted_mail": true}}`). The add-on checks with `messages.getFull(id, {decrypt: false})` first, because listing or reading the Attachments of an encrypted message decrypts it. Such a message is never decrypted and becomes one Skipped Sighting for its encrypted MIME part, since even its Attachments' names are encrypted. Inline PGP is not recognised as encrypted.
+- `excluded_file_type`: the type is not in `file_types_allowed` (empty, the default, allows every type DocHound can extract) or is in `file_types_denied`. Types are extensions; `jpg`/`jpeg` and `tif`/`tiff` are one type each. Types DocHound can't extract at all are not Sightings.
+- `too_large`: bigger than `max_attachment_size` bytes (default 50 MiB).
+
+All of these are daemon settings, changed in the search tab under **What to skip**. `{"op": "status"}` reports `skipped` counts by reason, separately from the Job counts, and the toolbar button's tooltip shows them. Indexing a message again under new settings records its Sightings afresh, so an Attachment can stop being skipped, or start.
 
 ## Visual Search
 

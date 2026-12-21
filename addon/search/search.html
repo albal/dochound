@@ -39,9 +39,26 @@
       <button type="button" id="pause">Pause indexing</button>
       <label>Jobs at once <input id="concurrency" type="number" min="1" max="16" step="1"></label>
     </div>
+    <p id="skip-counts" role="status" hidden></p>
     <details id="failed-jobs" hidden>
       <summary>Failed Jobs</summary>
       <ul id="error-list"></ul>
+    </details>
+    <details id="skip-settings">
+      <summary>What to skip</summary>
+      <form id="skip-form">
+        <label>Largest attachment <input id="max-size" type="number" min="0.1" step="any" required> MB</label>
+        <label>Only these types <input id="types-allowed" type="text" placeholder="all"></label>
+        <label>Never these types <input id="types-denied" type="text" placeholder="none"></label>
+        <button type="submit">Save</button>
+        <p class="hint" id="types-hint"></p>
+        <fieldset id="encrypted-accounts">
+          <legend>Index S/MIME and PGP encrypted mail for</legend>
+          <p class="hint">Off, encrypted messages are skipped and never decrypted. On, their attachments' text is stored unencrypted in the local Index. Inline PGP is not recognised as encrypted.</p>
+        </fieldset>
+        <p class="hint">New settings apply the next time a message is indexed.</p>
+        <p id="skip-settings-status" role="status"></p>
+      </form>
     </details>
   </section>
   <section id="visual" aria-label="Visual Search">

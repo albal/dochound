@@ -142,7 +142,7 @@ impl Harness {
 
     fn settings(&self) -> Settings {
         match self.request(Request::GetSettings) {
-            Reply::Settings(s) => s,
+            Reply::Settings(s) => *s,
             other => panic!("expected settings, got {other:?}"),
         }
     }
@@ -171,6 +171,7 @@ impl Harness {
             author: author.into(),
             date: 1_745_000_000_000,
             folder: "INBOX".into(),
+            skip_reason: None,
         }));
         self.upload(bytes, false);
     }

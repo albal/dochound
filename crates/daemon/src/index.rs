@@ -4,7 +4,7 @@ use std::path::Path;
 
 use dochound_protocol::{
     Account, JobCounts, JobError, JobState, RecordSighting, SearchFilters, SearchResult,
-    SightingSummary, VisualResult, MATCH_END, MATCH_START, MAX_REPLY_RESULTS_BYTES,
+    SightingSummary, SkipReason, SkippedCounts, VisualResult, MATCH_END, MATCH_START, MAX_REPLY_RESULTS_BYTES,
 };
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -54,7 +54,7 @@ CREATE TABLE sightings (
     subject     TEXT NOT NULL,
     author      TEXT NOT NULL,
     date        INTEGER NOT NULL,       -- ms since the Unix epoch
-    skip_reason TEXT,
+    skip_reason TEXT,                   -- encrypted | too_large | excluded_file_type
     UNIQUE (account_key, message_id, part_name)
 );
 CREATE INDEX sightings_hash ON sightings(hash);
@@ -169,29 +169,35 @@ impl Index {
              ON CONFLICT (key) DO UPDATE SET id_hint = coalesce(excluded.id_hint, id_hint)",
             params![s.account.key, s.account.id_hint],
         )?;
-        let existing: Option<i64> = tx
+        let existing: Option<(i64, Option<String>)> = tx
             .query_row(
-                "SELECT id FROM sightings
+                "SELECT id, hash FROM sightings
                  WHERE account_key = ?1 AND message_id = ?2 AND part_name = ?3",
                 params![s.account.key, s.message_id, s.part_name],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let sighting_id = match existing {
-            Some(id) => {
+        let skip_reason = s.skip_reason.map(skip_reason_str);
+        let sighting_id = match &existing {
+            Some((id, old_hash)) => {
                 tx.execute(
                     "UPDATE sightings SET synthetic = ?2, hash = ?3, filename = ?4,
-                         subject = ?5, author = ?6, date = ?7
+                         subject = ?5, author = ?6, date = ?7, skip_reason = ?8
                      WHERE id = ?1",
-                    params![id, s.synthetic, s.hash, s.filename, s.subject, s.author, s.date],
+                    params![id, s.synthetic, s.hash, s.filename, s.subject, s.author, s.date, skip_reason],
                 )?;
-                id
+                // A Sighting that changed Blob, or became a Skipped
+                // Sighting, no longer lends its filename to the old Blob.
+                if let Some(old) = old_hash.as_ref().filter(|h| s.hash.as_ref() != Some(*h)) {
+                    refresh_filenames(&tx, old)?;
+                }
+                *id
             }
             None => {
                 tx.execute(
                     "INSERT INTO sightings (account_key, message_id, synthetic, part_name,
-                         hash, filename, subject, author, date)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                         hash, filename, subject, author, date, skip_reason)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
                         s.account.key,
                         s.message_id,
@@ -201,7 +207,8 @@ impl Index {
                         s.filename,
                         s.subject,
                         s.author,
-                        s.date
+                        s.date,
+                        skip_reason
                     ],
                 )?;
                 tx.last_insert_rowid()
@@ -353,6 +360,25 @@ impl Index {
                 JobState::Extracting => counts.extracting = n,
                 JobState::Indexed => counts.indexed = n,
                 JobState::Failed => counts.failed = n,
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Skipped Sightings by reason.
+    pub fn skipped_counts(&self) -> Result<SkippedCounts> {
+        let mut counts = SkippedCounts::default();
+        let mut stmt = self.conn.prepare(
+            "SELECT skip_reason, count(*) FROM sightings
+             WHERE skip_reason IS NOT NULL GROUP BY skip_reason",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
+        for row in rows {
+            let (reason, n) = row?;
+            match reason.as_str() {
+                "encrypted" => counts.encrypted = n,
+                "too_large" => counts.too_large = n,
+                _ => counts.excluded_file_type = n,
             }
         }
         Ok(counts)
@@ -811,6 +837,14 @@ fn refresh_filenames(conn: &Connection, hash: &str) -> Result<()> {
 
 fn as_phrase(query: &str) -> String {
     format!("\"{}\"", query.replace('"', "\"\""))
+}
+
+fn skip_reason_str(reason: SkipReason) -> &'static str {
+    match reason {
+        SkipReason::Encrypted => "encrypted",
+        SkipReason::TooLarge => "too_large",
+        SkipReason::ExcludedFileType => "excluded_file_type",
+    }
 }
 
 fn parse_state(s: &str) -> JobState {

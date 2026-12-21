@@ -21,14 +21,32 @@ function short(n) {
   return n < 1000 ? String(n) : `${Math.floor(n / 1000)}k`;
 }
 
+const SKIP_LABELS = [
+  ["encrypted", "encrypted"],
+  ["too_large", "too large"],
+  ["excluded_file_type", "excluded file type"],
+];
+
+/**
+ * Status's Skipped Sighting counts as text, such as "2 encrypted, 1 too
+ * large", leaving out reasons with none; empty when nothing was skipped.
+ */
+export function describeSkipped(skipped) {
+  return SKIP_LABELS.filter(([key]) => skipped?.[key])
+    .map(([key, label]) => `${skipped[key]} ${label}`)
+    .join(", ");
+}
+
 /**
  * The toolbar badge for a Status reply: the number of Jobs still to do
  * (queued plus extracting), "!" when nothing is left to do but some Jobs
  * have failed, and a pause sign while the queue is paused. The title lists
- * every count.
+ * every Job count and, on a line of its own, the Skipped Sightings by
+ * reason; skips never change the badge text, since they are neither work
+ * to do nor failures.
  * @returns {{ text: string, title: string }}
  */
-export function badgeFor({ jobs, paused }) {
+export function badgeFor({ jobs, paused, skipped }) {
   const todo = jobs.queued + jobs.extracting;
   let text = todo ? short(todo) : jobs.failed ? "!" : "";
   if (paused && todo) text = `‖${text}`;
@@ -36,7 +54,8 @@ export function badgeFor({ jobs, paused }) {
     `DocHound: ${jobs.queued} queued, ${jobs.extracting} extracting, ` +
     `${jobs.indexed} indexed, ${jobs.failed} failed` +
     (paused ? " (paused)" : "");
-  return { text, title };
+  const skips = describeSkipped(skipped);
+  return { text, title: skips ? `${title}\nSkipped: ${skips}` : title };
 }
 
 /**

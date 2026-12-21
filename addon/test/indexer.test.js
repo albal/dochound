@@ -112,7 +112,7 @@ test("a small Attachment is uploaded in one base64 chunk marked done", async () 
     uploads.map(({ id, ...m }) => m),
     [{ op: "upload_blob", hash: SHA256_OF_ABC, mime: "application/pdf", offset: 0, data: "YWJj", done: true }],
   );
-  assert.deepEqual(summary, { sightings: 1, uploaded: 1, indexed: 1, failed: [] });
+  assert.deepEqual(summary, { sightings: 1, skipped: 0, uploaded: 1, indexed: 1, failed: [] });
 });
 
 test("a large Attachment is uploaded in chunks of 512 KiB, in order, and arrives intact", async () => {
@@ -152,10 +152,10 @@ test("for a Blob the daemon already knows, only the Sighting is sent and no byte
 
   assert.deepEqual(
     port.sent.map((m) => m.op),
-    ["check_blob", "record_sighting"],
+    ["get_settings", "check_blob", "record_sighting"],
   );
-  assert.equal(port.sent[0].hash, SHA256_OF_ABC);
-  assert.deepEqual(summary, { sightings: 1, uploaded: 0, indexed: 1, failed: [] });
+  assert.equal(port.sent[1].hash, SHA256_OF_ABC);
+  assert.deepEqual(summary, { sightings: 1, skipped: 0, uploaded: 0, indexed: 1, failed: [] });
 });
 
 test("for an unknown Blob, the add-on checks first, records the Sighting, then sends the bytes", async () => {
@@ -165,7 +165,7 @@ test("for an unknown Blob, the add-on checks first, records the Sighting, then s
 
   assert.deepEqual(
     port.sent.map((m) => m.op),
-    ["check_blob", "record_sighting", "upload_blob"],
+    ["get_settings", "check_blob", "record_sighting", "upload_blob"],
   );
 });
 
@@ -271,7 +271,7 @@ test("Index folder pages through the whole folder and queues every Attachment", 
   );
   assert.ok(sightings.every((m) => m.folder === "/[Gmail]/All Mail"));
   assert.equal(messages.openLists.size, 0, "every page was fetched");
-  assert.deepEqual(summary, { messages: 250, sightings: 250, uploaded: 250, indexed: 250, failed: [] });
+  assert.deepEqual(summary, { messages: 250, sightings: 250, skipped: 0, uploaded: 250, indexed: 250, failed: [] });
 });
 
 test("a PDF in several messages of a folder is sent once", async () => {
@@ -301,8 +301,8 @@ test("re-indexing an already-indexed folder sends no bytes again", async () => {
 test("an empty folder indexes nothing", async () => {
   const { indexer, port } = folderSetup(0, distinct);
   const summary = await indexer.indexFolder(ALL_MAIL);
-  assert.equal(port.sent.length, 0);
-  assert.deepEqual(summary, { messages: 0, sightings: 0, uploaded: 0, indexed: 0, failed: [] });
+  assert.equal(port.sent.length, 0, "not even the settings are read");
+  assert.deepEqual(summary, { messages: 0, sightings: 0, skipped: 0, uploaded: 0, indexed: 0, failed: [] });
 });
 
 test("a message whose Attachments can't be listed is reported and the folder carries on", async () => {
@@ -335,4 +335,165 @@ test("Index folder stops, rather than failing every message, when the native hos
 
   await assert.rejects(indexer.indexFolder(ALL_MAIL), /No such native application/);
   assert.equal(port.sent.filter((m) => m.op === "record_sighting").length, 3);
+});
+
+// Skipped Sightings: too large, excluded file type and encrypted mail.
+
+const MiB = 1024 * 1024;
+const at = (partName, name, contentType, size = 3) => ({ partName, name, contentType, bytes: new Uint8Array(size).fill(7) });
+
+/** Indexes one message (`store` entry 17) under daemon `settings`; `accountList` defaults to IMAP_ACCOUNT. */
+async function indexWith(entry, { settings = {}, accountList = [IMAP_ACCOUNT], folder } = {}) {
+  const port = fakeNativePort({ settings });
+  const messages = fakeMessagesApi({ 17: entry });
+  const indexer = createIndexer({ messages, accounts: fakeAccountsApi(accountList), daemon: connectDaemon(port) });
+  const summary = await indexer.indexMessage(header(folder ? { folder } : {}));
+  const sightings = port.sent.filter((m) => m.op === "record_sighting");
+  return { port, messages, summary, sightings };
+}
+
+const bytesSent = (port) => port.sent.filter((m) => ["check_blob", "upload_blob"].includes(m.op));
+
+test("an Attachment over the size limit is a Skipped Sighting 'too large' and its bytes are never read", async () => {
+  const { port, messages, summary, sightings } = await indexWith(
+    { attachments: [at("1.2", "scan.pdf", "application/pdf", 2 * MiB)] },
+    { settings: { max_attachment_size: MiB } },
+  );
+
+  assert.equal(sightings.length, 1);
+  assert.equal(sightings[0].skip_reason, "too_large");
+  assert.equal(sightings[0].hash, undefined, "a Skipped Sighting has no hash");
+  assert.equal(sightings[0].filename, "scan.pdf");
+  assert.equal(sightings[0].part_name, "1.2");
+  assert.deepEqual(messages.read, []);
+  assert.deepEqual(bytesSent(port), []);
+  assert.deepEqual(summary, { sightings: 1, skipped: 1, uploaded: 0, indexed: 0, failed: [] });
+});
+
+test("an Attachment exactly at the size limit is indexed", async () => {
+  const { sightings, port } = await indexWith(
+    { attachments: [at("1.2", "scan.pdf", "application/pdf", MiB)] },
+    { settings: { max_attachment_size: MiB } },
+  );
+  assert.equal(sightings[0].skip_reason, undefined);
+  assert.equal(port.sent.filter((m) => m.op === "upload_blob").length, 2);
+});
+
+test("the default size limit is the daemon's 50 MiB", async () => {
+  const { sightings } = await indexWith({ attachments: [at("1.2", "big.pdf", "application/pdf", 50 * MiB + 1)] });
+  assert.equal(sightings[0].skip_reason, "too_large");
+});
+
+test("a denied file type is a Skipped Sighting 'excluded file type', JPEG under either extension", async () => {
+  const { port, messages, sightings, summary } = await indexWith(
+    {
+      attachments: [
+        at("1.2", "photo.jpeg", "image/jpeg"),
+        at("1.3", "IMG_1.JPG", "application/octet-stream"),
+        at("1.4", "invoice.pdf", "application/pdf"),
+      ],
+    },
+    { settings: { file_types_denied: ["jpg"] } },
+  );
+
+  assert.deepEqual(
+    sightings.map((s) => [s.filename, s.skip_reason ?? null]),
+    [["photo.jpeg", "excluded_file_type"], ["IMG_1.JPG", "excluded_file_type"], ["invoice.pdf", null]],
+  );
+  assert.deepEqual(messages.read, [[17, "1.4"]], "only the PDF's bytes were read");
+  assert.equal(bytesSent(port).filter((m) => m.op === "check_blob").length, 1);
+  assert.equal(summary.skipped, 2);
+});
+
+test("with an allow list, other types DocHound could extract are Skipped Sightings 'excluded file type'", async () => {
+  const { sightings } = await indexWith(
+    {
+      attachments: [
+        at("1.2", "scan.tif", "image/tiff"),
+        at("1.3", "invoice", "application/pdf"), // no extension: typed by MIME type
+        at("1.4", "notes.txt", "text/plain"),
+      ],
+    },
+    { settings: { file_types_allowed: ["pdf"] } },
+  );
+
+  assert.deepEqual(
+    sightings.map((s) => [s.filename, s.skip_reason ?? null]),
+    [["scan.tif", "excluded_file_type"], ["invoice", null]],
+    "a type DocHound can't extract is not a Sighting at all",
+  );
+});
+
+test("an encrypted S/MIME message is one Skipped Sighting 'encrypted' and is never decrypted", async () => {
+  const { port, messages, sightings, summary } = await indexWith({
+    encrypted: "smime",
+    attachments: [at("1.2", "contract.pdf", "application/pdf")],
+  });
+
+  assert.deepEqual(messages.decrypted, [], "neither listAttachments nor getAttachmentFile ran");
+  assert.deepEqual(messages.read, []);
+  assert.deepEqual(bytesSent(port), []);
+  assert.equal(sightings.length, 1);
+  assert.equal(sightings[0].skip_reason, "encrypted");
+  assert.equal(sightings[0].hash, undefined);
+  assert.equal(sightings[0].part_name, "1", "the encrypted MIME part stands for the message's Attachments");
+  assert.equal(sightings[0].filename, "smime.p7m", "an encrypted Attachment's real name is itself encrypted");
+  assert.equal(sightings[0].message_id, "pcn-4711@council.example");
+  assert.deepEqual(summary, { sightings: 1, skipped: 1, uploaded: 0, indexed: 0, failed: [] });
+});
+
+test("a PGP/MIME encrypted message is a Skipped Sighting 'encrypted' too", async () => {
+  const { messages, sightings } = await indexWith({
+    encrypted: "pgp",
+    attachments: [at("1.2", "contract.pdf", "application/pdf")],
+  });
+  assert.deepEqual(messages.decrypted, []);
+  assert.deepEqual(sightings.map((s) => [s.part_name, s.skip_reason]), [["1", "encrypted"]]);
+});
+
+test("a message that is only S/MIME signed is indexed normally", async () => {
+  const { sightings } = await indexWith({
+    encrypted: "smime-signed",
+    attachments: [at("1.2", "contract.pdf", "application/pdf")],
+  });
+  assert.deepEqual(sightings.map((s) => [s.filename, s.skip_reason ?? null]), [["contract.pdf", null]]);
+});
+
+test("an Account opted in to encrypted mail has its encrypted Attachments indexed normally", async () => {
+  const { port, messages, sightings, summary } = await indexWith(
+    { encrypted: "smime", attachments: [at("1.2", "contract.pdf", "application/pdf")] },
+    { settings: { accounts: { "al@example.com/imap": { encrypted_mail: true } } } },
+  );
+
+  assert.deepEqual(messages.decrypted.length > 0, true);
+  assert.deepEqual(sightings.map((s) => [s.filename, s.skip_reason ?? null]), [["contract.pdf", null]]);
+  assert.equal(port.sent.filter((m) => m.op === "upload_blob").length, 1);
+  assert.equal(summary.skipped, 0);
+});
+
+test("the encrypted mail opt-in is per Account: another Account's opt-in changes nothing", async () => {
+  const home = { id: "account2", name: "Home", type: "pop3", identities: [{ email: "me@home.example" }] };
+  const { messages, sightings } = await indexWith(
+    { encrypted: "pgp", attachments: [at("1.2", "contract.pdf", "application/pdf")] },
+    {
+      accountList: [IMAP_ACCOUNT, home],
+      settings: { accounts: { "me@home.example/pop3": { encrypted_mail: true }, "al@example.com/imap": { encrypted_mail: false } } },
+    },
+  );
+  assert.deepEqual(messages.decrypted, []);
+  assert.equal(sightings[0].skip_reason, "encrypted");
+});
+
+test("Index folder reads the settings once and applies them to every message", async () => {
+  const port = fakeNativePort({ settings: { max_attachment_size: 5 } });
+  const { indexer } = folderSetup(3, (i) => new TextEncoder().encode(i === 1 ? "too big" : "ok"), { port });
+
+  const summary = await indexer.indexFolder(ALL_MAIL);
+
+  assert.equal(port.sent.filter((m) => m.op === "get_settings").length, 1);
+  assert.deepEqual(
+    port.sent.filter((m) => m.op === "record_sighting").map((m) => m.skip_reason ?? null),
+    [null, "too_large", null],
+  );
+  assert.equal(summary.skipped, 1);
 });

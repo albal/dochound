@@ -196,6 +196,7 @@ fn sighting(text: &str) -> RecordSighting {
         synthetic: false,
         part_name: "1.2".into(),
         hash: Some(sha256(text)),
+        skip_reason: None,
         filename: format!("{}.pdf", text.split_whitespace().next().unwrap_or("doc")),
         subject: "Scans".into(),
         author: "Al <al@example.com>".into(),

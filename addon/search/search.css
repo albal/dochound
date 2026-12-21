@@ -31,3 +31,8 @@ mark { background: #ffe08a; color: inherit; }
 #immich-form { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: baseline; margin-top: .5rem; }
 #immich-endpoint, #immich-model { width: 16em; }
 #immich-error { color: #c5221f; }
+#skip-form { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: baseline; margin: .5rem 0; }
+#skip-form .hint, #skip-form fieldset, #skip-settings-status { flex-basis: 100%; }
+#max-size { width: 6em; }
+.hint { color: GrayText; font-size: .9em; margin: .25rem 0; }
+#encrypted-accounts label { display: block; }

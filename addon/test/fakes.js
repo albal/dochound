@@ -3,9 +3,16 @@
 
 /**
  * A fake `messenger.messages`. `store` maps a message id to
- * `{ attachments: [{ partName, name, contentType, bytes }] }`. `folders` maps
- * a folder id to its MessageHeaders, which `list` hands out `pageSize` at a
+ * `{ attachments: [{ partName, name, contentType, bytes }], encrypted? }`.
+ * `encrypted` is `"smime"` or `"pgp"` for an encrypted message, or
+ * `"smime-signed"` for an S/MIME message that is only signed (opaque
+ * signed-data, which looks like encrypted mail but isn't). `folders` maps a
+ * folder id to its MessageHeaders, which `list` hands out `pageSize` at a
  * time like Thunderbird's MessageList paging.
+ *
+ * Like Thunderbird, `listAttachments` and `getAttachmentFile` decrypt an
+ * encrypted message without asking; `decrypted` records each message id they
+ * decrypted, and `read` each `[id, partName]` whose bytes were fetched.
  */
 export function fakeMessagesApi(store, { folders = {}, pageSize = 100 } = {}) {
   const lists = new Map();
@@ -18,9 +25,21 @@ export function fakeMessagesApi(store, { folders = {}, pageSize = 100 } = {}) {
     lists.set(id, rest);
     return { id, messages };
   }
+  const decrypted = [];
+  const read = [];
+  const decrypt = (id) => {
+    if (["smime", "pgp"].includes(store[id].encrypted)) decrypted.push(id);
+  };
   return {
+    decrypted,
+    read,
     /** Message lists still open; a caller that drains them leaves none. */
     openLists: lists,
+    async getFull(id, { decrypt: wantDecrypt = true } = {}) {
+      const m = store[id];
+      if (wantDecrypt) decrypt(id);
+      return fullMessage(m, wantDecrypt);
+    },
     async list(folderId) {
       if (typeof folderId !== "string") throw new Error("list takes a folder id in Manifest V3");
       const headers = folders[folderId];
@@ -34,15 +53,95 @@ export function fakeMessagesApi(store, { folders = {}, pageSize = 100 } = {}) {
       return page(rest);
     },
     async listAttachments(id) {
+      decrypt(id);
       return store[id].attachments.map(({ bytes, ...a }) => ({ ...a, size: bytes.length }));
     },
     async getAttachmentFile(id, partName) {
       const a = store[id].attachments.find((x) => x.partName === partName);
       if (!a) throw new Error(`no part ${partName} in message ${id}`);
+      decrypt(id);
+      read.push([id, partName]);
       return new File([a.bytes], a.name, { type: a.contentType });
     },
   };
 }
+
+/**
+ * The MessagePart tree `messages.getFull` returns, roughly as Thunderbird
+ * builds it. Without decryption an encrypted message shows only its
+ * encrypted part and `decryptionStatus: "skipped"`.
+ */
+function fullMessage(m, decrypted) {
+  const attachmentParts = () =>
+    m.attachments.map((a) => ({ partName: a.partName, contentType: a.contentType, name: a.name, size: a.bytes.length, headers: {} }));
+  const plain = (parts) => ({
+    partName: "",
+    contentType: "message/rfc822",
+    headers: {},
+    parts: [{ partName: "1", contentType: "multipart/mixed", headers: {}, parts: [{ partName: "1.1", contentType: "text/plain", headers: {} }, ...parts] }],
+  });
+  switch (m.encrypted) {
+    case "smime":
+      if (decrypted) return { ...plain(attachmentParts()), decryptionStatus: "success" };
+      return {
+        partName: "",
+        contentType: "message/rfc822",
+        decryptionStatus: "skipped",
+        headers: {},
+        parts: [{
+          partName: "1",
+          contentType: "application/pkcs7-mime",
+          name: "smime.p7m",
+          headers: { "content-type": ['application/pkcs7-mime; name="smime.p7m"; smime-type=enveloped-data'] },
+        }],
+      };
+    case "pgp":
+      if (decrypted) return { ...plain(attachmentParts()), decryptionStatus: "success" };
+      return {
+        partName: "",
+        contentType: "message/rfc822",
+        decryptionStatus: "skipped",
+        headers: {},
+        parts: [{
+          partName: "1",
+          contentType: "multipart/encrypted",
+          headers: { "content-type": ['multipart/encrypted; protocol="application/pgp-encrypted"; boundary="b"'] },
+          parts: [
+            { partName: "1.1", contentType: "application/pgp-encrypted", headers: {} },
+            { partName: "1.2", contentType: "application/octet-stream", name: "encrypted.asc", headers: {} },
+          ],
+        }],
+      };
+    case "smime-signed":
+      return {
+        ...plain(attachmentParts()),
+        decryptionStatus: "none",
+        parts: [{
+          partName: "1",
+          contentType: "application/pkcs7-mime",
+          name: "smime.p7m",
+          headers: { "content-type": ['application/pkcs7-mime; name="smime.p7m"; smime-type=signed-data'] },
+          parts: plain(attachmentParts()).parts,
+        }],
+      };
+    default:
+      return { ...plain(attachmentParts()), decryptionStatus: "none" };
+  }
+}
+
+/** The daemon's default Settings, as Get Settings returns them. */
+export const DEFAULT_SETTINGS = Object.freeze({
+  ocr_languages: ["eng"],
+  text_density_threshold: 50,
+  job_timeout_secs: 600,
+  ocr_page_cap: 200,
+  concurrency: 2,
+  paused: false,
+  max_attachment_size: 50 * 1024 * 1024,
+  file_types_allowed: [],
+  file_types_denied: [],
+  accounts: {},
+});
 
 /** A fake `messenger.accounts`. `accounts` is a list of MailAccount objects. */
 export function fakeAccountsApi(accounts) {
@@ -57,10 +156,11 @@ export function fakeAccountsApi(accounts) {
  * A fake native port that answers like the shim and daemon would and records
  * every message the add-on sends. A Blob becomes known to Check Blob once
  * its upload completes; `knownBlobs` lists hashes known from the start.
- * Pass `overrides` to change a reply: `overrides[op](message)` returns a
- * reply body or undefined for the default.
+ * `settings` changes what Get Settings returns from the defaults. Pass
+ * `overrides` to change a reply: `overrides[op](message)` returns a reply
+ * body or undefined for the default.
  */
-export function fakeNativePort({ knownBlobs = [], ...overrides } = {}) {
+export function fakeNativePort({ knownBlobs = [], settings = {}, ...overrides } = {}) {
   const sent = [];
   const known = new Set(knownBlobs);
   const messageListeners = [];
@@ -75,7 +175,7 @@ export function fakeNativePort({ knownBlobs = [], ...overrides } = {}) {
       const wire = JSON.parse(JSON.stringify(message));
       sent.push(wire);
       queueMicrotask(() => {
-        const body = overrides[wire.op]?.(wire) ?? defaultReply(wire, uploads, known);
+        const body = overrides[wire.op]?.(wire) ?? defaultReply(wire, uploads, known, settings);
         for (const l of messageListeners) l({ id: wire.id, ...body });
       });
     },
@@ -93,13 +193,19 @@ export function fakeNativePort({ knownBlobs = [], ...overrides } = {}) {
   return port;
 }
 
-function defaultReply(message, uploads, known) {
+function defaultReply(message, uploads, known, settings) {
   switch (message.op) {
+    case "get_settings":
+      return { result: "settings", ...DEFAULT_SETTINGS, ...settings };
     case "check_blob":
       return known.has(message.hash)
         ? { result: "blob_checked", known: true, job: "indexed" }
         : { result: "blob_checked", known: false, job: null };
     case "record_sighting":
+      // Like the daemon: a Skipped Sighting has no hash, any other has one.
+      if (!message.hash === !message.skip_reason) {
+        return { result: "error", code: "bad_request", message: "a Sighting needs a hash or a skip_reason" };
+      }
       return { result: "sighting_recorded", created: true };
     case "upload_blob": {
       const parts = uploads.get(message.hash + ":pending") ?? [];
@@ -114,7 +220,13 @@ function defaultReply(message, uploads, known) {
       return { result: "blob_uploaded", job: "queued", error: null };
     }
     case "status":
-      return { result: "status", jobs: { queued: 0, extracting: 0, indexed: known.size, failed: 0 }, paused: false, recent_errors: [] };
+      return {
+        result: "status",
+        jobs: { queued: 0, extracting: 0, indexed: known.size, failed: 0 },
+        paused: false,
+        recent_errors: [],
+        skipped: { encrypted: 0, too_large: 0, excluded_file_type: 0 },
+      };
     case "remove_location":
       return { result: "location_removed", locations: 1, sightings: 0 };
     case "text_search":
