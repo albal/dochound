@@ -1,17 +1,19 @@
 //! Visual Search: the [`Embedder`] adapter trait that keeps every Immich
-//! detail out of the daemon, loopback-only endpoints, and cosine similarity.
+//! detail out of the daemon, endpoint checking, and cosine similarity.
 //!
 //! The daemon talks to Immich only through [`Embedder`], and gives it only a
-//! [`Target`] whose address [`parse_endpoint`] has checked is loopback.
+//! [`Target`] whose address [`parse_endpoint`] has checked. The service may
+//! be on this machine or another one on the network (ADR-0004).
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
 /// Where to get embeddings and with which model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// A loopback address: [`parse_endpoint`] accepts nothing else.
-    pub addr: SocketAddr,
+    /// `host:port` as it goes in a URL, such as `127.0.0.1:3003`,
+    /// `[::1]:3003` or `immich.lan:3003`: what [`parse_endpoint`] returns.
+    pub addr: String,
     /// The CLIP model to run; the service loads whichever model is named.
     pub model: String,
 }
@@ -69,14 +71,17 @@ impl Health {
     }
 }
 
-/// Parses an endpoint such as `http://127.0.0.1:3003`, accepting only
-/// plain `http` to a loopback address: `127.0.0.0/8`, `[::1]` or
-/// `localhost` (taken as `127.0.0.1`, never looked up). No user info, no
-/// path but `/`. The port defaults to 80.
-pub fn parse_endpoint(endpoint: &str) -> Result<SocketAddr, String> {
+/// Parses an endpoint such as `http://127.0.0.1:3003` or
+/// `http://immich.lan:3003` into the `host:port` of a [`Target`]. Only plain
+/// `http` to a host name or an IP address is accepted: no user info, no path
+/// but `/`, and no unspecified (`0.0.0.0`, `[::]`) or multicast address.
+/// `localhost` is taken as `127.0.0.1`, never looked up; other names are
+/// looked up when Immich is called. Host names are lower-cased and the port
+/// defaults to 80.
+pub fn parse_endpoint(endpoint: &str) -> Result<String, String> {
     let refuse = || {
         format!(
-            "the Immich endpoint must be http:// to a loopback address, such as http://127.0.0.1:3003 (got {endpoint:?})"
+            "the Immich endpoint must be http:// to a host name or IP address, such as http://127.0.0.1:3003 or http://immich.lan:3003 (got {endpoint:?})"
         )
     };
     let rest = endpoint.strip_prefix("http://").ok_or_else(refuse)?;
@@ -85,15 +90,44 @@ pub fn parse_endpoint(endpoint: &str) -> Result<SocketAddr, String> {
         return Err(refuse());
     }
     let (host, port) = split_host_port(authority).ok_or_else(refuse)?;
-    let ip = if host.eq_ignore_ascii_case("localhost") {
+    let host = if authority.starts_with('[') {
+        // Only an IPv6 address goes in brackets.
+        let ip: IpAddr = host.parse().map_err(|_| refuse())?;
+        if !ip.is_ipv6() {
+            return Err(refuse());
+        }
+        ip
+    } else if host.eq_ignore_ascii_case("localhost") {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else if let Ok(ip) = host.parse::<IpAddr>() {
+        ip
+    } else if is_host_name(host) {
+        return Ok(format!("{}:{port}", host.to_ascii_lowercase()));
     } else {
-        host.parse::<IpAddr>().map_err(|_| refuse())?
+        return Err(refuse());
     };
-    if !ip.is_loopback() {
+    if host.is_unspecified() || host.is_multicast() {
         return Err(refuse());
     }
-    Ok(SocketAddr::new(ip, port))
+    Ok(match host {
+        IpAddr::V4(ip) => format!("{ip}:{port}"),
+        IpAddr::V6(ip) => format!("[{ip}]:{port}"),
+    })
+}
+
+/// A DNS name: dot-separated labels of letters, digits and inner hyphens,
+/// at most 63 bytes each and 253 in all. A name that is all digits and dots
+/// is not one, since a resolver may read it as an IPv4 address.
+fn is_host_name(host: &str) -> bool {
+    let label_ok = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    host.len() <= 253
+        && host.split('.').all(label_ok)
+        && !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
 /// Splits `host:port`, `host`, `[v6]:port` or `[v6]`.

@@ -10,7 +10,7 @@
   <form id="search-form" role="search">
     <span id="modes" role="radiogroup" aria-label="Search mode">
       <label><input type="radio" name="mode" value="text" checked> Text</label>
-      <label title="Find images by describing them, using your local Immich ML"><input type="radio" name="mode" value="visual" id="mode-visual" disabled> Visual</label>
+      <label title="Find images by describing them, using your Immich ML service"><input type="radio" name="mode" value="visual" id="mode-visual" disabled> Visual</label>
     </span>
     <input id="query" type="search" placeholder="Search attachment text and filenames" autofocus required>
     <button type="submit">Search</button>
@@ -76,7 +76,7 @@
       <summary>Immich settings</summary>
       <form id="immich-form">
         <label><input id="immich-enabled" type="checkbox"> Use Visual Search</label>
-        <label>Immich ML endpoint <input id="immich-endpoint" type="url" placeholder="http://127.0.0.1:3003" required></label>
+        <label title="On this machine or another one on your network, such as http://immich.lan:3003">Immich ML endpoint <input id="immich-endpoint" type="url" placeholder="http://127.0.0.1:3003" required></label>
         <label title="Use the CLIP model your Immich server is set to, so it is already downloaded">Model <input id="immich-model" type="text" placeholder="ViT-B-16-SigLIP2__webli" required></label>
         <button type="submit">Save</button>
         <span id="immich-error" role="alert"></span>

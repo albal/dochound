@@ -147,7 +147,7 @@ fn serve(replies: Vec<(u16, &'static str, Vec<u8>)>) -> (SocketAddr, JoinHandle<
 }
 
 fn target(addr: SocketAddr) -> Target {
-    Target { addr, model: MODEL.into() }
+    Target { addr: addr.to_string(), model: MODEL.into() }
 }
 
 const JSON: &str = "application/json";
