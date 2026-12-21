@@ -108,10 +108,9 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "dochound-protocol",
- "hex",
  "nix",
+ "serde",
  "serde_json",
- "sha2",
 ]
 
 [[package]]

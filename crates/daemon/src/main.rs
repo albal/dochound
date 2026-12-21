@@ -11,6 +11,8 @@ use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 
 fn main() -> ExitCode {
+    // Everything the daemon creates (Index, logs) is private to the user.
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
     let Some(paths) = Paths::for_current_user() else {
         eprintln!("dochound-daemon: cannot work out the data directory (set HOME or XDG_DATA_HOME)");
         return ExitCode::FAILURE;
