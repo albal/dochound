@@ -271,6 +271,62 @@ impl Index {
         Ok(removed)
     }
 
+    /// Moves the Sightings of one message from `folder` to `to_folder` in
+    /// `to_account` (the same Account if `None`). Returns how many moved.
+    pub fn move_location(
+        &mut self,
+        account_key: &str,
+        message_id: &str,
+        folder: &str,
+        to_folder: &str,
+        to_account: Option<&Account>,
+    ) -> Result<(u32, Removed)> {
+        let tx = self.conn.transaction()?;
+        let moving: Vec<(i64, String)> = tx
+            .prepare(
+                "SELECT s.id, s.part_name FROM sightings s JOIN locations l ON l.sighting_id = s.id
+                 WHERE s.account_key = ?1 AND s.message_id = ?2 AND l.folder = ?3",
+            )?
+            .query_map(params![account_key, message_id, folder], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?;
+        let target = to_account.filter(|a| a.key != account_key);
+        if let Some(a) = target {
+            tx.execute(
+                "INSERT INTO accounts (key, id_hint) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET id_hint = coalesce(excluded.id_hint, id_hint)",
+                params![a.key, a.id_hint],
+            )?;
+        }
+        for (id, part_name) in &moving {
+            tx.execute("DELETE FROM locations WHERE sighting_id = ?1 AND folder = ?2", params![id, folder])?;
+            let to_id = match target {
+                None => *id,
+                Some(a) => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO sightings (account_key, message_id, synthetic, part_name,
+                             hash, filename, subject, author, date, skip_reason)
+                         SELECT ?2, message_id, synthetic, part_name, hash, filename, subject,
+                             author, date, skip_reason
+                         FROM sightings WHERE id = ?1",
+                        params![id, a.key],
+                    )?;
+                    tx.query_row(
+                        "SELECT id FROM sightings WHERE account_key = ?1 AND message_id = ?2 AND part_name = ?3",
+                        params![a.key, message_id, part_name],
+                        |r| r.get(0),
+                    )?
+                }
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO locations (sighting_id, folder) VALUES (?1, ?2)",
+                params![to_id, to_folder],
+            )?;
+        }
+        let removed = clean_up(&tx, account_key, Some(message_id))?;
+        tx.commit()?;
+        Ok((moving.len() as u32, removed))
+    }
+
     /// Starts a Reconcile folder session, forgetting sessions left
     /// unfinished for too long.
     pub fn begin_reconcile(&mut self, account_key: &str, folder: &str, now_ms: i64) -> Result<u64> {

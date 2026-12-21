@@ -41,6 +41,7 @@ pub enum Request {
     RecordSighting(RecordSighting),
     UploadBlob(UploadBlob),
     RemoveLocation(RemoveLocation),
+    MoveLocation(MoveLocation),
     ReconcileFolder(ReconcileFolder),
     TextSearch(TextSearch),
     ListSightings(ListSightings),
@@ -239,6 +240,25 @@ pub struct RemoveLocation {
     pub folder: String,
 }
 
+/// Move Location: the message was moved from one folder to another, maybe
+/// in another Account. Every Sighting of the message with the Location
+/// `folder` has it replaced by `to_folder`, so a move never creates a
+/// duplicate Sighting and needs no bytes. Moved to another Account, the
+/// Sightings move there, keeping their details. A message that has no
+/// Sighting in `folder` is left alone: it was never indexed there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoveLocation {
+    pub account: Account,
+    pub message_id: String,
+    /// Folder path the message left.
+    pub folder: String,
+    /// Folder path the message is now in.
+    pub to_folder: String,
+    /// The Account the message moved to, if not `account`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_account: Option<Account>,
+}
+
 /// Reconcile folder: these are all the messages now in one folder of one
 /// Account. Every Sighting of the Account whose message is not in the list
 /// loses the folder as a Location, and clean-up cascades as for
@@ -430,6 +450,10 @@ pub enum Reply {
         /// Sightings were left.
         #[serde(default)]
         blobs: u32,
+    },
+    LocationMoved {
+        /// How many Sightings moved (one per part of the message).
+        sightings: u32,
     },
     /// The reply to a batch of Reconcile folder with `more: true`.
     ReconcileContinues {

@@ -10,7 +10,7 @@ use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
 use dochound_daemon::Daemon;
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
-    Account, CheckBlob, JobCounts, JobState, RecordSighting, RemoveLocation, Reply, Request,
+    Account, CheckBlob, JobCounts, MoveLocation, RecordSighting, RemoveLocation, Reply, Request,
     ReconcileFolder, SearchResult, SettingsUpdate, SkipReason, SkippedCounts, SkippedSighting,
     TextSearch, UploadBlob,
 };
@@ -441,4 +441,91 @@ fn a_batch_for_an_unknown_session_or_another_folder_is_refused_and_removes_nothi
         assert!(matches!(reply, Reply::Error { code: dochound_protocol::ErrorCode::BadRequest, .. }), "{reply:?}");
     }
     assert_eq!(h.search("invoice").len(), 1);
+}
+
+// Moves.
+
+impl Harness {
+    fn move_to(&self, message_id: &str, from: &str, to: &str, to_account: Option<Account>) -> Reply {
+        self.request(Request::MoveLocation(MoveLocation {
+            account: account(),
+            message_id: message_id.into(),
+            folder: from.into(),
+            to_folder: to.into(),
+            to_account,
+        }))
+    }
+
+    fn sightings_of(&self, text: &str) -> Vec<(String, String, Vec<String>)> {
+        match self.request(Request::ListSightings(dochound_protocol::ListSightings {
+            hash: sha256(text),
+            filters: Default::default(),
+            offset: 0,
+            limit: 20,
+        })) {
+            Reply::Sightings { sightings, .. } => {
+                let mut all: Vec<_> =
+                    sightings.into_iter().map(|s| (s.account.key, s.part_name, s.folders)).collect();
+                all.sort();
+                all
+            }
+            other => panic!("expected sightings, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn moving_a_message_moves_its_location_without_a_duplicate_sighting_or_new_job() {
+    let mut h = Harness::new();
+    h.index(hashed("pcn@x", "pcn.pdf", "penalty notice"), "penalty notice");
+    h.record(RecordSighting { part_name: "1.3".into(), ..skipped("pcn@x", "1.3", SkipReason::TooLarge) });
+
+    assert_eq!(h.move_to("pcn@x", "/INBOX", "/Archive/2025", None), Reply::LocationMoved { sightings: 2 });
+
+    assert_eq!(h.sightings_of("penalty notice"), vec![(WORK.into(), "1.2".into(), vec!["/Archive/2025".into()])]);
+    let results = h.search("penalty");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].other_sightings, 0);
+    assert_eq!(h.jobs().indexed, 1);
+    assert_eq!(h.skipped().too_large, 1, "the Skipped Sighting moved too and is counted once");
+    let (_, _, _, skipped) = reconciled(h.reconcile("/Archive/2025", &["pcn@x"]));
+    assert_eq!(skipped.len(), 1);
+}
+
+#[test]
+fn moving_a_gmail_message_out_of_one_label_keeps_its_other_labels() {
+    let mut h = Harness::new();
+    h.index(hashed("pcn@x", "pcn.pdf", "penalty notice"), "penalty notice");
+    h.record(RecordSighting { folder: "/[Gmail]/All Mail".into(), ..hashed("pcn@x", "pcn.pdf", "penalty notice") });
+
+    h.move_to("pcn@x", "/INBOX", "/Receipts", None);
+
+    assert_eq!(
+        h.sightings_of("penalty notice"),
+        vec![(WORK.into(), "1.2".into(), vec!["/Receipts".into(), "/[Gmail]/All Mail".into()])]
+    );
+}
+
+#[test]
+fn moving_a_message_to_another_account_moves_its_sightings_there() {
+    let mut h = Harness::new();
+    h.index(hashed("pcn@x", "pcn.pdf", "penalty notice"), "penalty notice");
+    let home = Account { key: "me@home.example/pop3".into(), id_hint: Some("account2".into()) };
+
+    assert_eq!(h.move_to("pcn@x", "/INBOX", "/Local", Some(home)), Reply::LocationMoved { sightings: 1 });
+
+    assert_eq!(
+        h.sightings_of("penalty notice"),
+        vec![("me@home.example/pop3".into(), "1.2".into(), vec!["/Local".into()])]
+    );
+    assert_eq!(h.search("penalty")[0].sighting.subject, "Scans", "the Sighting keeps its details");
+    assert_eq!(h.jobs().indexed, 1, "the Blob stayed");
+}
+
+#[test]
+fn moving_a_message_that_was_never_indexed_does_nothing() {
+    let h = Harness::new();
+
+    assert_eq!(h.move_to("never@x", "/INBOX", "/Archive", None), Reply::LocationMoved { sightings: 0 });
+    assert!(h.sightings_of("anything").is_empty());
 }

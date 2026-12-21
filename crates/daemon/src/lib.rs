@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dochound_protocol::paths::Paths;
 use dochound_protocol::{
-    CheckBlob, ErrorCode, JobState, ListSightings, ReconcileFolder, RecordSighting, RemoveLocation, Reply,
+    CheckBlob, ErrorCode, JobState, ListSightings, MoveLocation, ReconcileFolder, RecordSighting, RemoveLocation, Reply,
     Request, SearchFilters, Settings, SettingsUpdate, TextSearch, UploadBlob, RECENT_ERRORS,
 };
 use sha2::{Digest, Sha256};
@@ -81,6 +81,7 @@ impl Daemon {
             Request::RecordSighting(s) => inner.record_sighting(&s),
             Request::UploadBlob(u) => inner.upload_blob(&u),
             Request::RemoveLocation(r) => inner.remove_location(&r),
+            Request::MoveLocation(m) => inner.move_location(&m),
             Request::ReconcileFolder(r) => inner.reconcile_folder(&r),
             Request::TextSearch(q) => inner.text_search(&q),
             Request::ListSightings(l) => inner.list_sightings(&l),
@@ -272,6 +273,22 @@ impl Inner {
             .remove_location(&r.account.key, &r.message_id, &r.folder)
             .map_err(internal)?;
         Ok(self.removed(removed))
+    }
+
+    fn move_location(&self, m: &MoveLocation) -> Result<Reply, Reply> {
+        let to_key = m.to_account.as_ref().map_or(m.account.key.as_str(), |a| a.key.as_str());
+        if m.account.key.is_empty() || to_key.is_empty() || m.message_id.is_empty() {
+            return Err(bad_request("account keys and message_id are required"));
+        }
+        if m.folder.is_empty() || m.to_folder.is_empty() {
+            return Err(bad_request("folder and to_folder are required"));
+        }
+        let (sightings, removed) = self
+            .index()
+            .move_location(&m.account.key, &m.message_id, &m.folder, &m.to_folder, m.to_account.as_ref())
+            .map_err(internal)?;
+        self.delete_staging(&removed);
+        Ok(Reply::LocationMoved { sightings })
     }
 
     fn reconcile_folder(&self, r: &ReconcileFolder) -> Result<Reply, Reply> {
