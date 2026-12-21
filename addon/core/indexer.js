@@ -51,6 +51,23 @@ export async function* allMessages(messages, list) {
   }
 }
 
+/**
+ * Sends a Blob's bytes as Upload Blob chunks, one at a time: each waits until
+ * the shim has stored the previous one. Returns the daemon's reply to the
+ * last chunk, normally `{job: "queued"}`. With `forceOcr` the daemon
+ * re-extracts the Blob with forced OCR.
+ */
+export async function uploadBlob(daemon, hash, mime, bytes, { forceOcr } = {}) {
+  for (let offset = 0; ; offset += CHUNK_SIZE) {
+    const chunk = bytes.subarray(offset, offset + CHUNK_SIZE);
+    const done = offset + CHUNK_SIZE >= bytes.length;
+    const body = { op: "upload_blob", hash, mime, offset, data: toBase64(chunk), done };
+    if (forceOcr !== undefined) body.force_ocr = forceOcr;
+    const reply = await daemon.request(body);
+    if (done) return reply;
+  }
+}
+
 /** True when the native host has gone, so carrying on is pointless. */
 function isUnavailable(e) {
   return e instanceof DaemonError && e.code === "unavailable";
@@ -66,16 +83,6 @@ export function createIndexer({ messages, accounts, daemon }) {
       accountCache.set(accountId, { key: accountKey(account), id_hint: account.id });
     }
     return accountCache.get(accountId);
-  }
-
-  async function upload(hash, mime, bytes) {
-    // One chunk at a time: each waits until the shim has stored the previous one.
-    for (let offset = 0; ; offset += CHUNK_SIZE) {
-      const chunk = bytes.subarray(offset, offset + CHUNK_SIZE);
-      const done = offset + CHUNK_SIZE >= bytes.length;
-      const reply = await daemon.request({ op: "upload_blob", hash, mime, offset, data: toBase64(chunk), done });
-      if (done) return reply;
-    }
   }
 
   async function indexMessage(header) {
@@ -107,8 +114,8 @@ export function createIndexer({ messages, accounts, daemon }) {
         summary.sightings++;
         if (!known) {
           summary.uploaded++;
-          const reply = await upload(hash, attachment.contentType, bytes);
-          if (reply.job === "failed") throw new Error(reply.error ?? "extraction failed");
+          // The daemon queues a Job; its outcome shows in Status.
+          await uploadBlob(daemon, hash, attachment.contentType, bytes);
         }
         summary.indexed++;
       } catch (e) {
@@ -162,7 +169,8 @@ export function createIndexer({ messages, accounts, daemon }) {
      * @returns {Promise<{sightings: number, uploaded: number, indexed: number,
      *   failed: {filename: string, error: string}[]}>} `uploaded` counts
      *   Attachments whose bytes were sent; `indexed` those whose Blob is now
-     *   known to the daemon, whether sent or already there.
+     *   known to the daemon (queued, extracting or indexed), whether sent or
+     *   already there. A Job that fails later shows in Status, not here.
      */
     indexMessage,
   };

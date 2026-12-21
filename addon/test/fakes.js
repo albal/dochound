@@ -27,6 +27,11 @@ export function fakeMessagesApi(store, { folders = {}, pageSize = 100 } = {}) {
       if (!headers) throw new Error(`no folder ${folderId}`);
       return page(headers);
     },
+    /** Supports `headerMessageId` only, searching every folder. */
+    async query({ headerMessageId, ...rest }) {
+      if (Object.keys(rest).length) throw new Error(`fake query supports only headerMessageId`);
+      return page(Object.values(folders).flat().filter((h) => h.headerMessageId === headerMessageId));
+    },
     async continueList(id) {
       const rest = lists.get(id);
       if (!rest) throw new Error(`no message list ${id}`);
@@ -111,8 +116,10 @@ function defaultReply(message, uploads, known) {
       uploads.delete(message.hash + ":pending");
       uploads.set(message.hash, new Uint8Array(Buffer.concat(parts)));
       known.add(message.hash);
-      return { result: "blob_uploaded", job: "indexed", error: null };
+      return { result: "blob_uploaded", job: "queued", error: null };
     }
+    case "status":
+      return { result: "status", jobs: { queued: 0, extracting: 0, indexed: known.size, failed: 0 }, paused: false, recent_errors: [] };
     case "text_search":
       return { result: "search_results", results: [], has_more: false };
     default:
