@@ -30,7 +30,7 @@ pub mod index;
 pub mod server;
 pub mod visual;
 
-use extract::{ExtractOptions, Extractor, Pipeline};
+use extract::{ExtractOptions, Extraction, Extractor, Pipeline};
 use index::{EmbedJob, Index, QueuedJob, Removed};
 use visual::{Embedder, Health, NoEmbedder, Target};
 
@@ -634,52 +634,65 @@ impl Inner {
     }
 
     /// Embeds one image Blob's staged bytes with the current model, and
-    /// nothing else: no text extraction, no OCR.
+    /// nothing else: no text extraction, no OCR. If the bytes are gone the
+    /// Blob stays on the rebuild list.
     fn run_embed_job(self: Arc<Self>, job: EmbedJob) {
-        let embedding = match job.staging.as_deref().map(|name| StagedFile::new(&self.staging_dir, name)) {
-            Some(Ok(staged)) if staged.0.exists() => self.embed_staged(&job.hash, &staged.0),
-            // The bytes are gone; the Blob stays on the rebuild list.
-            _ => None,
-        };
-        let stored = match &embedding {
-            Some(e) => self.store_embedding(&job.hash, e),
-            None => Ok(()),
-        }
-        .and_then(|_| self.index().finish_embed_job(&job.hash));
-        if let Err(e) = stored {
-            eprintln!("dochound-daemon: cannot record the embedding of {}: {e}", job.hash);
-        }
-        *self.running() -= 1;
-        self.dispatch();
+        let embedding = self
+            .staged_file(job.staging.as_deref())
+            .and_then(|staged| self.embed_staged(&job.hash, &staged.0));
+        self.end_work(&job.hash, embedding, |index| index.finish_embed_job(&job.hash));
     }
 
-    /// Runs one Job to its end, deleting its staging file before recording
-    /// the outcome, then starts the next.
+    /// Runs one Job to its end, then starts the next. The text is stored,
+    /// and searchable, as soon as it is extracted; an image is then
+    /// embedded while its bytes are still staged. The Job ends, deleting its
+    /// staging file and recording its outcome, once both are done.
     fn run_job(self: Arc<Self>, job: QueuedJob) {
-        let (outcome, embedding) = match job.staging.as_deref().map(|name| StagedFile::new(&self.staging_dir, name)) {
-            Some(Ok(staged)) if staged.0.exists() => {
+        let (outcome, embedding) = match self.staged_file(job.staging.as_deref()) {
+            Some(staged) => {
                 let opts = self.extract_options(job.force_ocr);
-                let outcome = self.extractor.extract(&staged.0, &job.mime, &opts);
-                let embedding = self.embed_staged(&job.hash, &staged.0);
-                drop(staged);
-                (outcome, embedding)
+                let outcome = self
+                    .extractor
+                    .extract(&staged.0, &job.mime, &opts)
+                    .and_then(|extraction| self.store_text(&job.hash, &extraction));
+                (outcome, self.embed_staged(&job.hash, &staged.0))
             }
-            _ => (Err("the Attachment's bytes were lost before its Job ran; retry it".to_string()), None),
+            None => (Err("the Attachment's bytes were lost before its Job ran; retry it".to_string()), None),
         };
-        let stored = {
-            let mut index = self.index();
-            match outcome {
-                Ok(x) => index.store_text(&job.hash, &x.method, x.language.as_deref(), &x.text, now_ms()),
-                Err(e) => index.fail_job(&job.hash, &e, now_ms()),
-            }
-        };
-        let embedded = match &embedding {
-            Some(e) => self.store_embedding(&job.hash, e),
+        self.end_work(&job.hash, embedding, |index| match &outcome {
+            Ok(()) => index.mark_indexed(&job.hash, now_ms()),
+            Err(error) => index.fail_job(&job.hash, error, now_ms()),
+        });
+    }
+
+    /// A queued Job's staging file, if its bytes are still on disk.
+    fn staged_file(&self, staging: Option<&str>) -> Option<StagedFile> {
+        let staged = StagedFile::new(&self.staging_dir, staging?).ok()?;
+        staged.0.exists().then_some(staged)
+    }
+
+    /// Stores a Job's extracted text, replacing any the Blob had.
+    fn store_text(&self, hash: &str, extraction: &Extraction) -> Result<(), String> {
+        self.index()
+            .store_text(hash, &extraction.method, extraction.language.as_deref(), &extraction.text)
+            .map_err(|e| format!("cannot store the extracted text: {e}"))
+    }
+
+    /// Ends a Job or embed-only work: stores the image's embedding, if one
+    /// was made, then `finish`, then frees its slot and starts the next.
+    fn end_work(
+        self: &Arc<Self>,
+        hash: &str,
+        embedding: Option<Embedding>,
+        finish: impl FnOnce(&mut Index) -> index::Result<()>,
+    ) {
+        let stored = match &embedding {
+            Some(e) => self.store_embedding(hash, e),
             None => Ok(()),
         };
-        let stored = stored.and(embedded);
-        if let Err(e) = stored {
-            eprintln!("dochound-daemon: cannot record the Job for {}: {e}", job.hash);
+        let finished = finish(&mut self.index());
+        if let Err(e) = stored.and(finished) {
+            eprintln!("dochound-daemon: cannot record how the work on {hash} ended: {e}");
         }
         *self.running() -= 1;
         self.dispatch();

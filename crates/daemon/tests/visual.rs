@@ -10,7 +10,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use dochound_daemon::extract::{ExtractOptions, Extraction, Extractor};
@@ -42,16 +42,23 @@ fn vector_for(label: &str) -> Vec<f32> {
 #[derive(Default)]
 struct FakeState {
     down: bool,
+    /// While set, embedding an image waits for it to be cleared.
+    hold: bool,
     /// Every call: (`image` or `text` or `check`, address, model).
     calls: Vec<(String, String, String)>,
 }
 
 #[derive(Default, Clone)]
-struct FakeImmich(Arc<Mutex<FakeState>>);
+struct FakeImmich(Arc<Mutex<FakeState>>, Arc<Condvar>);
 
 impl FakeImmich {
     fn set_down(&self, down: bool) {
         self.0.lock().unwrap().down = down;
+    }
+
+    fn hold(&self, on: bool) {
+        self.0.lock().unwrap().hold = on;
+        self.1.notify_all();
     }
 
     fn calls(&self, kind: &str) -> Vec<(String, String)> {
@@ -76,6 +83,11 @@ impl Embedder for FakeImmich {
     }
 
     fn embed_image(&self, target: &Target, image: &[u8]) -> Result<Vec<f32>, String> {
+        let mut s = self.0.lock().unwrap();
+        while s.hold {
+            s = self.1.wait(s).unwrap();
+        }
+        drop(s);
         self.record("image", target)?;
         let label = image.strip_prefix(PNG).ok_or("not a PNG")?;
         Ok(vector_for(std::str::from_utf8(label).unwrap()))
@@ -334,6 +346,30 @@ fn an_indexed_image_gets_an_embedding_from_the_configured_model() {
     assert_eq!(visual.state, VisualState::Available);
     assert_eq!(visual.model, "ViT-B-32__openai");
     assert_eq!((visual.embedded, visual.images), (1, 1));
+}
+
+#[test]
+fn an_images_text_is_searchable_before_immich_has_embedded_it() {
+    let mut h = Harness::enabled();
+    h.immich.hold(true);
+    h.index_image("receipt", "Al <al@example.com>");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.text_search("receipt").is_empty() {
+        assert!(Instant::now() < deadline, "the text was not stored while Immich was busy");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!h.daemon.is_idle(), "the Job is not over until the image is embedded");
+    assert_eq!(fs::read_dir(&h.paths.staging_dir).unwrap().count(), 1, "the bytes are still there to embed");
+
+    h.immich.hold(false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.visual().embedded == 0 || !h.daemon.is_idle() {
+        assert!(Instant::now() < deadline, "the image was not embedded");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read_dir(&h.paths.staging_dir).unwrap().count(), 0);
+    assert_eq!(h.visual_search("receipt"), vec!["receipt.png"]);
 }
 
 #[test]

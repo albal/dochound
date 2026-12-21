@@ -798,21 +798,13 @@ impl Index {
         Ok(errors)
     }
 
-    /// Stores extracted text and marks the Job indexed.
-    pub fn store_text(
-        &mut self,
-        hash: &str,
-        method: &str,
-        language: Option<&str>,
-        text: &str,
-        now_ms: i64,
-    ) -> Result<()> {
+    /// Stores a Job's extracted text, replacing any the Blob had. The Job
+    /// stays extracting until [`Self::mark_indexed`].
+    pub fn store_text(&mut self, hash: &str, method: &str, language: Option<&str>, text: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE blobs SET job_state = 'indexed', error = NULL, method = ?2, language = ?3,
-                 indexed_at = ?4, staging = NULL, force_ocr = 0
-             WHERE hash = ?1",
-            params![hash, method, language, now_ms],
+            "UPDATE blobs SET method = ?2, language = ?3 WHERE hash = ?1",
+            params![hash, method, language],
         )?;
         let id: Option<i64> =
             tx.query_row("SELECT id FROM blobs WHERE hash = ?1", [hash], |r| r.get(0)).optional()?;
@@ -825,6 +817,17 @@ impl Index {
         )?;
         refresh_filenames(&tx, hash)?;
         tx.commit()
+    }
+
+    /// Ends a Job whose text is stored: marks it indexed.
+    pub fn mark_indexed(&mut self, hash: &str, now_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE blobs SET job_state = 'indexed', error = NULL, indexed_at = ?2, staging = NULL,
+                 force_ocr = 0
+             WHERE hash = ?1",
+            params![hash, now_ms],
+        )?;
+        Ok(())
     }
 
     /// Marks the Job failed with its error. A Blob that had text from an
