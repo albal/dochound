@@ -186,13 +186,14 @@ impl Harness {
             mime: String::new(),
             staging,
             force_ocr,
+            embed_only: false,
         }));
         assert!(matches!(reply, Reply::BlobUploaded { .. }), "upload failed: {reply:?}");
     }
 
     fn status(&self) -> (JobCounts, VisualStatus) {
         match self.request(Request::Status) {
-            Reply::Status { jobs, visual, .. } => (jobs, visual),
+            Reply::Status { jobs, visual, .. } => (jobs, *visual),
             other => panic!("expected status, got {other:?}"),
         }
     }

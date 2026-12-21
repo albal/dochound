@@ -65,6 +65,7 @@ impl Harness {
             mime: "application/pdf".into(),
             staging,
             force_ocr: false,
+            embed_only: false,
         }));
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.jobs().queued + self.jobs().extracting > 0 {

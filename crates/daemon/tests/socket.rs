@@ -99,6 +99,7 @@ fn queue_a_job(daemon: &Daemon, paths: &Paths) {
         mime: String::new(),
         staging: "upload-1".into(),
         force_ocr: false,
+        embed_only: false,
     }));
     assert_eq!(reply, Reply::BlobUploaded { job: JobState::Queued, error: None });
 }

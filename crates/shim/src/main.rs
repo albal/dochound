@@ -57,6 +57,7 @@ fn run(paths: &Paths) -> io::Result<()> {
                             mime: chunk.mime,
                             staging,
                             force_ocr: chunk.force_ocr,
+                            embed_only: chunk.embed_only,
                         }),
                     };
                     relay.send(&to_json(&request))

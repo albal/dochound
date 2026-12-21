@@ -72,6 +72,7 @@ impl Harness {
             mime: "application/pdf".into(),
             staging: staging.to_string(),
             force_ocr: false,
+            embed_only: false,
         }));
         self.wait_for_jobs();
         reply

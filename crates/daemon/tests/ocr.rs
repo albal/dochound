@@ -66,6 +66,7 @@ impl Harness {
             mime: mime.into(),
             staging,
             force_ocr,
+            embed_only: false,
         }));
         assert_eq!(reply, Reply::BlobUploaded { job: JobState::Queued, error: None });
         let deadline = Instant::now() + Duration::from_secs(120);
