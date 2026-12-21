@@ -5,6 +5,7 @@
 //! [`Target`] whose address [`parse_endpoint`] has checked is loopback.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
 /// Where to get embeddings and with which model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,33 @@ impl Embedder for NoEmbedder {
     }
     fn embed_text(&self, t: &Target, _: &str) -> Result<Vec<f32>, String> {
         self.check(t).map(|_| Vec::new())
+    }
+}
+
+/// After Immich failed, how long Status trusts that before asking again.
+pub const RECHECK_AFTER: Duration = Duration::from_secs(15);
+
+/// Whether Immich answered the last call made to it.
+#[derive(Debug, Default)]
+pub struct Health {
+    last: Option<(Target, Result<(), String>, Instant)>,
+}
+
+impl Health {
+    pub fn record(&mut self, target: &Target, result: Result<(), String>) {
+        self.last = Some((target.clone(), result, Instant::now()));
+    }
+
+    /// What the last call to `target` showed, unless it is not worth
+    /// trusting: there was none, it went elsewhere, or it failed a while
+    /// ago. A success is trusted until a call fails.
+    pub fn known(&self, target: &Target) -> Option<Result<(), String>> {
+        match &self.last {
+            Some((t, result, at)) if t == target => {
+                (result.is_ok() || at.elapsed() < RECHECK_AFTER).then(|| result.clone())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -102,4 +130,22 @@ pub fn check_model(model: &str) -> Result<(), String> {
     } else {
         Err(format!("the model must be a plain CLIP model name, such as ViT-B-32__openai (got {model:?})"))
     }
+}
+
+/// Cosine similarity of two embeddings, or `None` when they can't be
+/// compared: different dimensions, or a zero vector. Neither needs to be
+/// normalised first.
+pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let (mut dot, mut aa, mut bb) = (0f64, 0f64, 0f64);
+    for (x, y) in a.iter().zip(b) {
+        let (x, y) = (f64::from(*x), f64::from(*y));
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    let norms = (aa * bb).sqrt();
+    (norms > 0.0 && norms.is_finite()).then(|| (dot / norms) as f32)
 }

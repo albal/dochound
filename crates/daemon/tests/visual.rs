@@ -315,3 +315,79 @@ fn a_model_name_must_be_a_plain_name() {
         assert_error(h.immich(ImmichUpdate { model: Some(model.into()), ..Default::default() }), ErrorCode::BadRequest);
     }
 }
+
+#[test]
+fn an_indexed_image_gets_an_embedding_from_the_configured_model() {
+    let mut h = Harness::enabled();
+    h.immich(ImmichUpdate {
+        endpoint: Some("http://127.0.0.1:3100".into()),
+        model: Some("ViT-B-32__openai".into()),
+        ..Default::default()
+    });
+    h.index_image("cat", "Al <al@example.com>");
+    h.index_text("invoice boiler");
+    h.settle();
+
+    assert_eq!(h.immich.calls("image"), vec![("127.0.0.1:3100".to_string(), "ViT-B-32__openai".to_string())]);
+    let visual = h.visual();
+    assert_eq!(visual.state, VisualState::Available);
+    assert_eq!(visual.model, "ViT-B-32__openai");
+    assert_eq!((visual.embedded, visual.images), (1, 1));
+}
+
+#[test]
+fn visual_search_ranks_image_blobs_by_similarity_to_the_description() {
+    let mut h = Harness::enabled();
+    for label in ["dog", "receipt", "kitten", "cat", "puppy"] {
+        h.index_image(label, "Al <al@example.com>");
+    }
+    h.settle();
+
+    assert_eq!(h.visual_search("cat"), ["cat.png", "kitten.png", "puppy.png", "dog.png", "receipt.png"]);
+    assert_eq!(h.visual_search("puppy")[..2], ["puppy.png", "dog.png"]);
+    // Scores are cosine similarities: the vector's length doesn't count.
+    match h.visual_search_with("receipt", SearchFilters::default()) {
+        Reply::VisualResults { results, has_more: false, .. } => {
+            assert_eq!(results[0].filename, "receipt.png");
+            assert!((results[0].score - 1.0).abs() < 1e-5, "{}", results[0].score);
+            assert!(results[1].score.abs() < 1e-5);
+        }
+        other => panic!("expected visual results, got {other:?}"),
+    }
+    assert_eq!(h.immich.calls("text").len(), 3);
+}
+
+#[test]
+fn visual_search_pages_its_ranking() {
+    let mut h = Harness::enabled();
+    for label in ["dog", "receipt", "kitten", "cat", "puppy"] {
+        h.index_image(label, "Al <al@example.com>");
+    }
+    h.settle();
+    let page = |offset| {
+        match h.request(Request::VisualSearch(VisualSearch { description: "cat".into(), offset, limit: 2, ..Default::default() })) {
+            Reply::VisualResults { results, has_more, next_offset } => (names(&results), has_more, next_offset),
+            other => panic!("expected visual results, got {other:?}"),
+        }
+    };
+    assert_eq!(page(0), (vec!["cat.png".into(), "kitten.png".into()], true, Some(2)));
+    assert_eq!(page(2), (vec!["puppy.png".into(), "dog.png".into()], true, Some(4)));
+    assert_eq!(page(4), (vec!["receipt.png".into()], false, None));
+}
+
+#[test]
+fn visual_search_applies_the_filters() {
+    let mut h = Harness::enabled();
+    h.index_image("cat", "Bea <bea@example.com>");
+    h.index_image("kitten", "Al <al@example.com>");
+    h.settle();
+    let filters = SearchFilters { sender: Some("al@".into()), ..Default::default() };
+    match h.visual_search_with("cat", filters) {
+        Reply::VisualResults { results, .. } => {
+            assert_eq!(names(&results), ["kitten.png"]);
+            assert_eq!(results[0].sighting.author, "Al <al@example.com>");
+            assert_eq!(results[0].other_sightings, 0);
+        }
+        other => panic!("expected visual results, got {other:?}"),
+    }
+}
